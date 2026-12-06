@@ -235,7 +235,7 @@ void Forward::qsa(const QsaWeights& w, int32_t cache, int32_t layer_idx, float* 
     const int32_t T         = io.T;
     const int32_t max_blocks = io.pass == Pass::Prefill
                                    ? std::max<int32_t>(1, (io.last_position + 1) / 4)
-                                   : ctx_.state->max_blocks();
+                                   : (st.kv.capacity_tokens / 4);
     const cudaStream_t aux = fork_aux(io, s);
     if (aux) {
         dense(ws.mix, T, w.idx_qk, k::linear_store_bf16(ws.idx), aux);

@@ -358,8 +358,9 @@ StepResult StepRunner::first_token(int32_t length) {
     k::sample(ws.logits, 1, dims::kVocab, config_dev_, in_dev_->positions, k::kSamplePurposePrefill,
               out_dev_->licensed, ws.sample_ws, ws.sample_ws_bytes, s);
     step_finish_single(in_dev_, out_dev_, s);
-    const bool draft_mtp    = mtp_ && rt_.options().max_context - rt_.position() >= kMtpDrafts - 1;
-    const bool draft_dflash = dflash_ && rt_.options().max_context - rt_.position() >= 1;
+    const int32_t active_cap = rt_.active_max_context();
+    const bool draft_mtp    = mtp_ && active_cap - rt_.position() >= kMtpDrafts - 1;
+    const bool draft_dflash = dflash_ && active_cap - rt_.position() >= 1;
     const bool draft        = draft_mtp || draft_dflash;
     if (draft_dflash) {
         rt_.sync_dflash_supplement(s);
@@ -382,12 +383,13 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
     const int32_t k = int32_t(drafts.size());
     const int32_t T = k + 1;
     if (T > dims::kMaxGraphWidth) throw std::invalid_argument("step: too many drafts");
-    const int32_t p0 = rt_.position();
-    if (T > rt_.options().max_context - p0) {
+    const int32_t p0         = rt_.position();
+    const int32_t active_cap = rt_.active_max_context();
+    if (T > active_cap - p0) {
         throw std::length_error("step exceeds the context capacity");
     }
-    const bool draft = (mtp_ && rt_.options().max_context - p0 - T >= kMtpDrafts - 1) ||
-                       (dflash_ && rt_.options().max_context - p0 - T >= 1);
+    const bool draft = (mtp_ && active_cap - p0 - T >= kMtpDrafts - 1) ||
+                       (dflash_ && active_cap - p0 - T >= 1);
     const bool graph = use_graphs_ && ((!mtp_ && !dflash_) || draft);
     cudaStream_t s   = rt_.stream();
     const uint32_t seq = rt_.next_seq();

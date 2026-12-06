@@ -30,7 +30,8 @@ struct StateOptions {
   kernels::QsaKvFormat kv_format = kernels::QsaKvFormat::K8V8;
   bool has_mtp = true;
   bool has_dflash = false;
-  int32_t max_loop_passes = 1;  // 1 (stock), 2, or 3
+  int32_t max_loop_passes = 1;   // 1 (stock), 2, or 3
+  int32_t loop_max_context = 0;  // 0 = same as max_context; cap extra T>=2 QSA caches
 };
 
 struct QsaLayerState {
@@ -58,6 +59,7 @@ class ModelState {
   void reset(cudaStream_t stream);
 
   [[nodiscard]] int32_t capacity() const noexcept { return capacity_; }
+  [[nodiscard]] int32_t loop_capacity() const noexcept { return loop_capacity_; }
   [[nodiscard]] int32_t max_blocks() const noexcept { return capacity_ / 4; }
   [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
   [[nodiscard]] kernels::QsaKvFormat kv_format() const noexcept { return options_.kv_format; }
@@ -98,6 +100,7 @@ class ModelState {
  private:
   StateOptions options_;
   int32_t capacity_ = 0;
+  int32_t loop_capacity_ = 0;
   int32_t max_loop_passes_ = 1;
   int32_t base_qsa_caches_ = kQsaCaches;
   int32_t num_qsa_caches_ = kQsaCaches;

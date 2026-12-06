@@ -122,12 +122,13 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         ple_store_ = std::make_unique<io::PleStore>(sf, eos);
 
         StateOptions sopt;
-        sopt.max_context     = options_.max_context;
-        sopt.kv_format       = options_.kv;
-        sopt.has_mtp         = options_.mtp;
-        sopt.has_dflash      = has_dflash;
-        sopt.max_loop_passes = loop_weights_.max_passes();
-        state_               = std::make_unique<ModelState>(sopt);
+        sopt.max_context      = options_.max_context;
+        sopt.loop_max_context = options_.loop_max_context;
+        sopt.kv_format        = options_.kv;
+        sopt.has_mtp          = options_.mtp;
+        sopt.has_dflash       = has_dflash;
+        sopt.max_loop_passes  = loop_weights_.max_passes();
+        state_                = std::make_unique<ModelState>(sopt);
 
         WorkspaceOptions wsopt;
         wsopt.max_tokens = options_.prefill_chunk;
@@ -361,7 +362,7 @@ void ModelRuntime::commit(std::span<const int32_t> tokens) {
 void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* hooks,
                            std::optional<int32_t> next_token) {
     if (tokens.empty()) return;
-    if (position_ + int64_t(tokens.size()) > options_.max_context) {
+    if (position_ + int64_t(tokens.size()) > active_max_context()) {
         throw std::length_error("prompt exceeds the context capacity");
     }
     note_dflash_tokens(tokens);
@@ -391,7 +392,7 @@ void ModelRuntime::prefill_multimodal(std::span<const int32_t> tokens,
         throw std::runtime_error("multimodal input received, but Qwen4 vision encoder is not loaded");
     }
     if (tokens.empty()) return;
-    if (position_ + int64_t(tokens.size()) > options_.max_context) {
+    if (position_ + int64_t(tokens.size()) > active_max_context()) {
         throw std::length_error("prompt exceeds the context capacity");
     }
 
@@ -632,8 +633,13 @@ std::string ModelRuntime::summary() const {
       << "workspace " << double(workspace_->bytes()) / kGiB << " GiB, "
       << "PLE " << (ple_in_vram() ? "vram" : ple_store_->ram_mode_name()) << " "
       << double(ple_store_->table_bytes()) / kGiB << " GiB, "
-      << "ctx " << options_.max_context << ", chunk " << options_.prefill_chunk << ", kv "
-      << (options_.kv == kernels::QsaKvFormat::K8V4   ? "k8v4"
+      << "ctx " << options_.max_context
+      << (state_->loop_capacity() < state_->capacity()
+              ? (" (loop_ctx " + std::to_string(state_->loop_capacity()) + ")")
+              : std::string{})
+      << ", chunk " << options_.prefill_chunk << ", kv "
+      << (options_.kv == kernels::QsaKvFormat::K4V4   ? "k4v4"
+          : options_.kv == kernels::QsaKvFormat::K8V4 ? "k8v4"
           : options_.kv == kernels::QsaKvFormat::K8V8 ? "k8v8"
                                                       : "bf16")
       << ", dense " << (options_.dense_bf16 ? "bf16" : "fp8")

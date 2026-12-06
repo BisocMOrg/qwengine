@@ -309,6 +309,7 @@ void Engine::Impl::start_runtime() {
     ro.loop_dir              = options.loop_dir;
     ro.loop_passes           = options.loop_passes;
     ro.loop_cd_omega         = options.loop_cd_omega;
+    ro.loop_max_context      = static_cast<std::int32_t>(options.loop_max_context);
     ro.vision                = options.vision;
     ro.vision_max_pixels     = static_cast<std::int32_t>(options.vision_max_pixels);
     ro.max_context           = static_cast<std::int32_t>(options.max_context);
@@ -319,6 +320,9 @@ void Engine::Impl::start_runtime() {
         break;
     case KvCacheStorage::K8V4:
         ro.kv = kernels::QsaKvFormat::K8V4;
+        break;
+    case KvCacheStorage::K4V4:
+        ro.kv = kernels::QsaKvFormat::K4V4;
         break;
     case KvCacheStorage::BF16:
         ro.kv = kernels::QsaKvFormat::BF16;
@@ -466,13 +470,36 @@ void Engine::Impl::process(RequestState& rq) {
 
     const std::vector<std::int32_t>& prompt = rq.prompt.token_ids;
     const auto n                            = static_cast<std::int32_t>(prompt.size());
-    const std::int32_t capacity             = rt_->options().max_context;
+    const std::int32_t full_capacity        = rt_->options().max_context;
+    const std::int32_t loop_capacity        = std::min(full_capacity, rt_->loop_capacity());
     if (n == 0) throw RequestError(RequestErrorKind::InvalidRequest, "prompt is empty");
-    if (n >= capacity) {
+    if (n >= full_capacity) {
         throw RequestError(RequestErrorKind::ContextLengthExceeded,
                            "prompt of " + std::to_string(n) + " tokens leaves no room in context " +
-                               std::to_string(capacity));
+                               std::to_string(full_capacity));
     }
+
+    // Per-request Looped-Qwen4 mode selection with graceful T=1 fallback when prompt exceeds loop_ctx.
+    std::int32_t req_passes =
+        rq.options.execution.loop_passes.value_or(default_loop_passes_);
+    float req_omega =
+        (req_passes >= 2) ? rq.options.execution.loop_cd_omega.value_or(default_loop_cd_omega_)
+                          : 0.0f;
+    if (!rt_->loop_weights().supports_passes(req_passes)) {
+        throw RequestError(RequestErrorKind::InvalidRequest,
+                           "requested loop_passes=" + std::to_string(req_passes) +
+                               " is not supported by loaded loop adapter");
+    }
+    if (req_omega < -1.0f || req_omega > 1.0f) {
+        throw RequestError(RequestErrorKind::InvalidRequest, "loop_cd_omega must be in [-1, 1]");
+    }
+    if (req_passes >= 2 && loop_capacity < full_capacity && n + 1024 >= loop_capacity) {
+        spdlog::info("loop_passes={} prompt ({} tokens) exceeds loop_ctx ({}); falling back to T=1",
+                     req_passes, n, loop_capacity);
+        req_passes = 1;
+        req_omega  = 0.0f;
+    }
+    const std::int32_t capacity     = (req_passes >= 2) ? loop_capacity : full_capacity;
     const std::uint32_t requested   = rq.options.execution.requested_output_tokens;
     const auto room                 = static_cast<std::uint32_t>(capacity - n);
     const std::uint32_t effective   = std::min(requested, room);
@@ -497,20 +524,6 @@ void Engine::Impl::process(RequestState& rq) {
     sampling.seed              = rq.sampling.seed;
     runner_->set_sampling(sampling);
 
-    // Per-request Looped-Qwen4 mode selection (clears prefix cache on mode switch).
-    const std::int32_t req_passes =
-        rq.options.execution.loop_passes.value_or(default_loop_passes_);
-    const float req_omega =
-        (req_passes >= 2) ? rq.options.execution.loop_cd_omega.value_or(default_loop_cd_omega_)
-                          : 0.0f;
-    if (!rt_->loop_weights().supports_passes(req_passes)) {
-        throw RequestError(RequestErrorKind::InvalidRequest,
-                           "requested loop_passes=" + std::to_string(req_passes) +
-                               " is not supported by loaded loop adapter");
-    }
-    if (req_omega < -1.0f || req_omega > 1.0f) {
-        throw RequestError(RequestErrorKind::InvalidRequest, "loop_cd_omega must be in [-1, 1]");
-    }
     if (req_passes != active_loop_passes_ || req_omega != active_loop_cd_omega_) {
         seq_.clear();
         sessions_->clear();

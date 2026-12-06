@@ -21,10 +21,11 @@ namespace qwengine {
 using TokenId = std::int32_t;
 
 // QSA KV cache storage per token per layer: K8V8 (E4M3 K and V, 1032 B, default), K8V4 (E4M3 K,
-// 4-bit V, 804 B), BF16 (2048 B).
+// 4-bit V, 804 B), K4V4 (4-bit NVFP4 K and V, 576 B), BF16 (2048 B).
 enum class KvCacheStorage : std::uint8_t {
     K8V8,
     K8V4,
+    K4V4,
     BF16,
 };
 
@@ -34,6 +35,8 @@ enum class KvCacheStorage : std::uint8_t {
         return "k8v8";
     case KvCacheStorage::K8V4:
         return "k8v4";
+    case KvCacheStorage::K4V4:
+        return "k4v4";
     case KvCacheStorage::BF16:
         return "bf16";
     }
@@ -79,8 +82,9 @@ struct EngineOptions {
     bool dflash_use_draft_head = true;
     // Optional Looped-Qwen4-35B-A3B v4 adapter directory (mlx_t2/mlx_t3) or safetensors file.
     std::filesystem::path loop_dir;
-    std::int32_t loop_passes = 0;      // 0 = auto (max loaded if loop_dir set, else 1)
-    float loop_cd_omega      = 0.0f;   // LoopCD-Hidden extrapolation weight [-1, 1]
+    std::int32_t loop_passes     = 0;     // 0 = auto (max loaded if loop_dir set, else 1)
+    float loop_cd_omega          = 0.0f;  // LoopCD-Hidden extrapolation weight [-1, 1]
+    std::uint32_t loop_max_context = 0;   // 0 = same as max_context; cap extra T>=2 KV caches
     bool vision              = true;   // load Qwen4 Vision ViT when present in model_dir
     std::uint32_t vision_max_pixels = 8388608;
     // Empty selects <model_dir>/tokenizer-compat/chat_template.jinja (or <model_dir>/chat_template.jinja).

@@ -52,9 +52,12 @@ void qsa_qk_norm_rope(const __nv_bfloat16* qkv, const float* q_norm, const float
 //      K8V8 (516 B per token per KV head): K exactly as K8V4; V like K:
 //        v      uint8 E4M3 codes [pages][2][64][256]   of H·v
 //        v_scale FP16           [pages][2][64]        scale = fp16(absmax / 448) per (token, head)
+//      K4V4 (288 B per token per KV head): K and V both use NVFP4 group-16 packed E2M1 + E4M3:
+//        k, v           uint8 packed E2M1 [pages][2][64][128] of H·k / H·v
+//        k_scale,v_scale uint8 E4M3       [pages][2][64][16]  per 16-element group
 //      BF16 (validation option): k, v bf16 [pages][2][64][256]; k_scale = v_scale = nullptr.
 // ---------------------------------------------------------------------------------------------
-enum class QsaKvFormat : int32_t { K8V4 = 0, BF16 = 1, K8V8 = 2 };
+enum class QsaKvFormat : int32_t { K8V4 = 0, BF16 = 1, K8V8 = 2, K4V4 = 3 };
 
 struct QsaKvCache {
     QsaKvFormat format = QsaKvFormat::K8V4;
@@ -67,7 +70,7 @@ struct QsaKvCache {
 
 inline constexpr int32_t kQsaKvPageTokens = 64;
 
-// Bytes per token per layer (both KV heads): K8V4 804, K8V8 1032, BF16 2048.
+// Bytes per token per layer (both KV heads): K4V4 576, K8V4 804, K8V8 1032, BF16 2048.
 size_t qsa_kv_bytes_per_token(QsaKvFormat format);
 // Bytes of one layer's cache for `capacity_tokens` (rounded up to whole 64-token pages).
 size_t qsa_kv_layer_bytes(QsaKvFormat format, int32_t capacity_tokens);

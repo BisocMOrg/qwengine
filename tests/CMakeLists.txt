@@ -55,3 +55,12 @@ target_link_libraries(test_vision PRIVATE
   qwengine_core
   CUDA::cudart)
 add_test(NAME vision COMMAND test_vision)
+
+add_executable(test_k4v4_and_1m test_k4v4_and_1m.cu)
+qwengine_internal_includes(test_k4v4_and_1m)
+target_link_libraries(test_k4v4_and_1m PRIVATE
+  qwengine_model
+  qwengine_kernels_qsa
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME k4v4_and_1m COMMAND test_k4v4_and_1m)

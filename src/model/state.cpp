@@ -35,20 +35,28 @@ struct Layout {
   std::size_t gdn_control = 0;
   int32_t base_qsa = kQsaCaches;
   int32_t num_qsa = kQsaCaches;
+  int32_t loop_cap = 0;
+  std::vector<int32_t> layer_cap;
   std::vector<std::size_t> kv;
   std::vector<std::size_t> indexer;
+  std::vector<std::size_t> indexer_bytes;
   std::size_t ple = 0, ring_mrope = 0, dflash_ring = 0, dflash_ring_bytes = 0, total = 0;
-  std::size_t gdn_pool_bytes = 0, kv_bytes = 0, indexer_bytes = 0;
+  std::size_t gdn_pool_bytes = 0;
 };
 
 Layout layout(const StateOptions& o) {
   const int32_t cap = round_capacity(o.max_context);
+  const int32_t loop_cap =
+      (o.loop_max_context > 0 && o.loop_max_context < cap) ? round_capacity(o.loop_max_context) : cap;
   Layout l;
+  l.loop_cap = loop_cap;
   l.max_loop_passes = validate_loop_passes(o.max_loop_passes);
   l.base_qsa = o.has_mtp ? kQsaCaches : kMtpCache;
   l.num_qsa = l.base_qsa + (l.max_loop_passes - 1) * kernels::kLoopQsaCount;
+  l.layer_cap.resize(std::size_t(l.num_qsa), cap);
   l.kv.resize(std::size_t(l.num_qsa), 0);
   l.indexer.resize(std::size_t(l.num_qsa), 0);
+  l.indexer_bytes.resize(std::size_t(l.num_qsa), 0);
 
   std::size_t off = 0;
   l.gdn_pool_bytes = kernels::gdn_state_pool_bytes(1);
@@ -58,11 +66,14 @@ Layout layout(const StateOptions& o) {
     l.gdn_records[std::size_t(p)] = off; off = align_up(off + rec_bytes);
   }
   l.gdn_control = off; off = align_up(off + sizeof(kernels::GdnStepControl));
-  l.kv_bytes = kernels::qsa_kv_layer_bytes(o.kv_format, cap);
-  l.indexer_bytes = kernels::indexer_state_bytes(cap);
   for (int i = 0; i < l.num_qsa; ++i) {
-    l.kv[std::size_t(i)] = off;      off = align_up(off + l.kv_bytes);
-    l.indexer[std::size_t(i)] = off; off = align_up(off + l.indexer_bytes);
+    const int32_t c = (i < l.base_qsa) ? cap : loop_cap;
+    l.layer_cap[std::size_t(i)] = c;
+    const std::size_t kv_bytes = kernels::qsa_kv_layer_bytes(o.kv_format, c);
+    const std::size_t idx_bytes = kernels::indexer_state_bytes(c);
+    l.kv[std::size_t(i)] = off;            off = align_up(off + kv_bytes);
+    l.indexer[std::size_t(i)] = off;       off = align_up(off + idx_bytes);
+    l.indexer_bytes[std::size_t(i)] = idx_bytes;
   }
   l.ple = off; off = align_up(off + std::size_t(dims::kPleConvState) * dims::kStreamHidden * 2);
   l.ring_mrope = off; off = align_up(off + std::size_t(l.num_qsa) * 256);
@@ -83,14 +94,14 @@ std::size_t ModelState::device_bytes(const StateOptions& options) { return layou
 
 std::vector<PositionRegion> ModelState::position_regions(const StateOptions& options) {
   const Layout l = layout(options);
-  const int32_t cap = round_capacity(options.max_context);
-  const auto planes = kernels::qsa_kv_planes(options.kv_format, cap);
   std::vector<PositionRegion> regions;
   for (int i = 0; i < l.num_qsa; ++i) {
+    const int32_t c = l.layer_cap[std::size_t(i)];
+    const auto planes = kernels::qsa_kv_planes(options.kv_format, c);
     for (const auto& p : planes)
-      if (p.bytes) regions.push_back({l.kv[std::size_t(i)] + p.offset, p.bytes, p.bytes / std::size_t(cap)});
-    const std::size_t keys = std::size_t(cap / 4) * 128 * 2;
-    regions.push_back({l.indexer[std::size_t(i)] + align_up(16 * 128 * 2), keys, keys / std::size_t(cap)});
+      if (p.bytes) regions.push_back({l.kv[std::size_t(i)] + p.offset, p.bytes, p.bytes / std::size_t(c)});
+    const std::size_t keys = std::size_t(c / 4) * 128 * 2;
+    regions.push_back({l.indexer[std::size_t(i)] + align_up(16 * 128 * 2), keys, keys / std::size_t(c)});
   }
   return regions;
 }
@@ -98,6 +109,7 @@ std::vector<PositionRegion> ModelState::position_regions(const StateOptions& opt
 ModelState::ModelState(const StateOptions& options, void* memory)
     : options_(options), capacity_(round_capacity(options.max_context)) {
   const Layout l = layout(options);
+  loop_capacity_ = l.loop_cap;
   max_loop_passes_ = l.max_loop_passes;
   base_qsa_caches_ = l.base_qsa;
   num_qsa_caches_ = l.num_qsa;
@@ -120,13 +132,14 @@ ModelState::ModelState(const StateOptions& options, void* memory)
   gdn_control_ = reinterpret_cast<kernels::GdnStepControl*>(base + l.gdn_control);
   qsa_.resize(std::size_t(l.num_qsa));
   for (int i = 0; i < l.num_qsa; ++i) {
+    const int32_t c = l.layer_cap[std::size_t(i)];
     QsaLayerState& q = qsa_[std::size_t(i)];
-    q.kv = kernels::qsa_kv_cache_view(options.kv_format, base + l.kv[std::size_t(i)], capacity_);
+    q.kv = kernels::qsa_kv_cache_view(options.kv_format, base + l.kv[std::size_t(i)], c);
     auto* ix = base + l.indexer[std::size_t(i)];
     q.ring = reinterpret_cast<__nv_bfloat16*>(ix);
     q.block_keys = reinterpret_cast<__nv_bfloat16*>(ix + align_up(16 * 128 * 2));
     q.ring_mrope = reinterpret_cast<int32_t*>(base + l.ring_mrope + std::size_t(i) * 256);
-    if (align_up(16 * 128 * 2) + std::size_t(capacity_ / 4) * 128 * 2 > l.indexer_bytes)
+    if (align_up(16 * 128 * 2) + std::size_t(c / 4) * 128 * 2 > l.indexer_bytes[std::size_t(i)])
       throw std::logic_error("indexer state layout does not fit indexer_state_bytes");
   }
   ple_state_ = reinterpret_cast<__nv_bfloat16*>(base + l.ple);

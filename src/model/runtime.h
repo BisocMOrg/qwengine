@@ -47,6 +47,7 @@ struct RuntimeOptions {
     std::filesystem::path loop_dir;
     int32_t loop_passes              = 0;     // 0 = auto (max available if loop_dir set, else 1)
     float loop_cd_omega              = 0.0f;
+    int32_t loop_max_context         = 0;     // 0 = same as max_context; cap extra T>=2 KV caches
     bool vision                      = true;  // load Qwen4 ViT weights when present in model_dir
     int32_t vision_max_pixels        = 8388608;
     int32_t logit_rows               = 16;
@@ -78,6 +79,11 @@ public:
     [[nodiscard]] const DFlashWeights& dflash_weights() const noexcept { return dflash_weights_; }
     [[nodiscard]] bool has_dflash() const noexcept { return dflash_weights_.loaded(); }
     [[nodiscard]] const LoopWeights& loop_weights() const noexcept { return loop_weights_; }
+    [[nodiscard]] int32_t loop_capacity() const noexcept { return state_->loop_capacity(); }
+    [[nodiscard]] int32_t active_max_context() const noexcept {
+        return active_loop_passes_ >= 2 ? std::min(options_.max_context, state_->loop_capacity())
+                                        : options_.max_context;
+    }
     [[nodiscard]] bool has_loop() const noexcept { return loop_weights_.loaded(); }
     [[nodiscard]] bool has_vision() const noexcept { return vision_weights_.loaded(); }
     [[nodiscard]] const vision::VisionConfig& vision_config() const noexcept { return vision_config_; }
