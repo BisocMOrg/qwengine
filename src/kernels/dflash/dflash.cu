@@ -881,54 +881,75 @@ __launch_bounds__(128) __global__
 }
 
 // ---------------------------------------------------------------------------
-// 9. Lazy Sequential DFlash2 Candidate Selector Walk (1 CTA, 256 threads)
+// 9. Parallel 16-Warp DFlash2 Candidate Selector Walk (1 CTA, 512 threads = 16 warps)
+// Evaluates all 16 top-K candidates per slot simultaneously across 16 warps (16x MLP on 121 MiB
+// succ_cb with coalesced 16-byte loads, reducing barriers from 224 -> 21 per step).
 
-__launch_bounds__(256) __global__ void dflash_select_candidates_kernel(
+__launch_bounds__(512) __global__ void dflash_select_candidates_kernel(
     const float* __restrict__ topk_vals, const std::int32_t* __restrict__ topk_ids,
     const float* __restrict__ g_proj, const __nv_bfloat16* __restrict__ pred_cb,
     const __nv_bfloat16* __restrict__ succ_cb, const std::int32_t* __restrict__ anchor_dev,
     const std::int32_t* __restrict__ frontier_dev, const std::uint32_t* __restrict__ seq_dev,
     const SamplingConfig* __restrict__ cfg_ptr, std::int32_t slots,
     std::int32_t* __restrict__ drafts_out, DraftDistribution* __restrict__ dists_out) {
-    const int r = static_cast<int>(threadIdx.x);  // 0..255 (full selector rank = 256)
+    static_assert(kDflashSelectorTopK == 16 && kDflashSelectorRank == 256);
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;  // 0..15 (one warp per candidate c)
+    const int lane = tid & 31;  // 0..31 (8 rank dims per lane = 256)
 
-    __shared__ float warp_smem[8];
+    __shared__ float s_pg[kDflashSelectorRank];
     __shared__ float scores[kDflashSelectorTopK];
     __shared__ std::int32_t s_pred;
-    __shared__ std::int32_t s_cids[kDflashSelectorTopK];
+    __shared__ std::int32_t s_cids[kDflashDraftSlots][kDflashSelectorTopK];
+    __shared__ float s_vals[kDflashDraftSlots][kDflashSelectorTopK];
 
-    const SamplingConfig cfg   = *cfg_ptr;
-    const bool greedy          = !(cfg.temperature > 0.0f);
+    const SamplingConfig cfg    = *cfg_ptr;
+    const bool greedy           = !(cfg.temperature > 0.0f);
     const std::int32_t frontier = *frontier_dev;
     const std::uint32_t seq     = seq_dev ? *seq_dev : 0u;
 
-    if (r == 0) s_pred = *anchor_dev;
+    const int total_cand = slots * kDflashSelectorTopK;
+    if (tid < total_cand) {
+        const int si = tid >> 4;
+        const int ci = tid & 15;
+        s_cids[si][ci] = topk_ids[tid];
+        s_vals[si][ci] = topk_vals[tid];
+    }
+    if (tid == 0) s_pred = *anchor_dev;
     __syncthreads();
 
     for (int i = 0; i < slots; ++i) {
         const std::int32_t pred = s_pred;
-        if (r < kDflashSelectorTopK) {
-            s_cids[r] = topk_ids[i * kDflashSelectorTopK + r];
+        if (tid < kDflashSelectorRank) {
+            s_pg[tid] = __bfloat162float(
+                            pred_cb[static_cast<std::int64_t>(pred) * kDflashSelectorRank + tid]) *
+                        g_proj[i * kDflashSelectorRank + tid];
         }
         __syncthreads();
 
-        const float p_g = __bfloat162float(
-                              pred_cb[static_cast<std::int64_t>(pred) * kDflashSelectorRank + r]) *
-                          g_proj[i * kDflashSelectorRank + r];
+        // All 16 warps fetch their candidate's 256-dim BF16 successor row in parallel (uint4 = 8 bf16).
+        const std::int32_t cid  = s_cids[i][warp];
+        const uint4 raw         = *reinterpret_cast<const uint4*>(
+            succ_cb + static_cast<std::int64_t>(cid) * kDflashSelectorRank + lane * 8);
+        const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        const float4 pg0        = *reinterpret_cast<const float4*>(&s_pg[lane * 8]);
+        const float4 pg1        = *reinterpret_cast<const float4*>(&s_pg[lane * 8 + 4]);
+        const float2 s01        = __bfloat1622float2(p[0]);
+        const float2 s23        = __bfloat1622float2(p[1]);
+        const float2 s45        = __bfloat1622float2(p[2]);
+        const float2 s67        = __bfloat1622float2(p[3]);
+        const float prod =
+            fmaf(pg0.x, s01.x,
+                 fmaf(pg0.y, s01.y,
+                      fmaf(pg0.z, s23.x,
+                           fmaf(pg0.w, s23.y,
+                                fmaf(pg1.x, s45.x,
+                                     fmaf(pg1.y, s45.y, fmaf(pg1.z, s67.x, pg1.w * s67.y)))))));
+        const float dot = df_warp_sum(prod);
+        if (lane == 0) scores[warp] = s_vals[i][warp] + dot;
+        __syncthreads();
 
-        for (int c = 0; c < kDflashSelectorTopK; ++c) {
-            const std::int32_t cid = s_cids[c];
-            const float prod =
-                p_g * __bfloat162float(
-                          succ_cb[static_cast<std::int64_t>(cid) * kDflashSelectorRank + r]);
-            const float dot = block_sum_256(prod, warp_smem);
-            if (r == 0) {
-                scores[c] = topk_vals[i * kDflashSelectorTopK + c] + dot;
-            }
-            __syncthreads();
-        }
-
-        if (r == 0) {
+        if (tid == 0) {
             int best = 0;
             if (greedy) {
                 float best_s = scores[0];
@@ -957,7 +978,7 @@ __launch_bounds__(256) __global__ void dflash_select_candidates_kernel(
                 if (dists_out) {
                     dists_out[i].n = kDflashSelectorTopK;
                     for (int c = 0; c < kDflashSelectorTopK; ++c) {
-                        dists_out[i].ids[c]   = s_cids[c];
+                        dists_out[i].ids[c]   = s_cids[i][c];
                         dists_out[i].probs[c] = probs[c];
                     }
                 }
@@ -973,7 +994,7 @@ __launch_bounds__(256) __global__ void dflash_select_candidates_kernel(
                     }
                 }
             }
-            const std::int32_t chosen = s_cids[best];
+            const std::int32_t chosen = s_cids[i][best];
             drafts_out[i]             = chosen;
             s_pred                    = chosen;
         }
@@ -1116,7 +1137,7 @@ void dflash_select_candidates(const float* topk_vals, const std::int32_t* topk_i
                               const SamplingConfig* config, std::int32_t slots,
                               std::int32_t* drafts_out, DraftDistribution* dists_out,
                               cudaStream_t stream) {
-    dflash_select_candidates_kernel<<<1, 256, 0, stream>>>(
+    dflash_select_candidates_kernel<<<1, 512, 0, stream>>>(
         topk_vals, topk_ids, g_proj, pred_cb, succ_cb, anchor_dev, frontier_dev, seq_dev, config,
         slots, drafts_out, dists_out);
     CUDA_CHECK(cudaGetLastError());
