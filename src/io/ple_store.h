@@ -86,6 +86,13 @@ public:
     // Releases host mmap regions once the table has been uploaded into VRAM.
     void release_host_mappings();
 
+    // Loads the 19.07 GiB PLE table into one contiguous RAM mapping via parallel pread
+    // (trying 1 GiB HugeTLB -> 2 MiB HugeTLB -> 2 MiB anonymous THP when RAM headroom permits).
+    // Returns true on success (releasing file mmaps); false falls back to file mmap + prewarm.
+    bool try_load_ram(int read_threads = 8);
+    [[nodiscard]] const char* ram_mode_name() const noexcept;
+    [[nodiscard]] bool is_ram_loaded() const noexcept { return contiguous_base_ != nullptr; }
+
     // Starts a non-blocking sequential background reader to warm the Linux page cache when system
     // RAM has sufficient MemAvailable headroom (or forced via QWENGINE_PLE_PREWARM=1).
     void start_background_prewarm();
@@ -116,8 +123,12 @@ private:
     PleParams params_{};
     std::vector<MappedFile> mappings_;
     std::vector<ShardLocation> shard_locs_;
-    std::vector<const std::uint8_t*> shard_base_;  // [128] pointers into mmap'd files
-    std::uint64_t lookups_ = 0;
+    std::vector<const std::uint8_t*> shard_base_;  // [128] pointers into mmap'd files or RAM
+    void* ram_base_                     = nullptr;
+    std::size_t ram_bytes_              = 0;
+    const std::uint8_t* contiguous_base_ = nullptr;
+    const char* ram_mode_               = "mmap";
+    std::uint64_t lookups_              = 0;
 
     // Lightweight persistent worker pool for parallel prefill gathers (T >= 64).
     std::mutex pool_mu_;

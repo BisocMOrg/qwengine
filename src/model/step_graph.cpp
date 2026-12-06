@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -62,8 +63,12 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
         int dev = 0, sms = 0;
         if (cudaGetDevice(&dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
-            sms > 42) {
-            bg_fold_ctas_ = std::max(128, sms - 42);
+            sms > 10) {
+            bg_fold_ctas_ = std::max(128, sms - 10);
+        }
+        if (const char* env = std::getenv("QWENGINE_BG_FOLD_CTAS")) {
+            const int v = std::atoi(env);
+            if (v > 0) bg_fold_ctas_ = v;
         }
     }
     const DevLayout l = dev_layout();

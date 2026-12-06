@@ -52,7 +52,7 @@ private:
 class MappedHostBuffer {
 public:
     MappedHostBuffer() noexcept = default;
-    explicit MappedHostBuffer(std::size_t bytes);
+    explicit MappedHostBuffer(std::size_t bytes, bool write_combined = false);
     ~MappedHostBuffer();
 
     MappedHostBuffer(const MappedHostBuffer&)            = delete;

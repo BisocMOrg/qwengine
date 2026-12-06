@@ -190,8 +190,14 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         } else {
             const std::size_t ple_bytes =
                 std::size_t(options_.prefill_chunk) * dims::kPleHeads * dims::kPleRowBytes;
-            ple_buf_ = MappedHostBuffer(ple_bytes);
-            ple_store_->start_background_prewarm();
+            bool use_wc = true;
+            if (const char* env = std::getenv("QWENGINE_PLE_WC")) {
+                if (std::strcmp(env, "0") == 0) use_wc = false;
+            }
+            ple_buf_ = MappedHostBuffer(ple_bytes, /*write_combined=*/use_wc);
+            if (!ple_store_->try_load_ram(options_.read_threads)) {
+                ple_store_->start_background_prewarm();
+            }
         }
         input_staging_ = std::make_unique<PinnedHostBuffer>(
             sizeof(int32_t) * (2 * std::size_t(options_.prefill_chunk) + 64));
@@ -457,7 +463,7 @@ std::string ModelRuntime::summary() const {
       << "NVFP4 experts " << double(weights_.experts_vram_bytes()) / kGiB << " GiB, "
       << "state " << double(state_->bytes()) / kGiB << " GiB, "
       << "workspace " << double(workspace_->bytes()) / kGiB << " GiB, "
-      << "PLE " << (ple_in_vram() ? "vram " : "mmap ")
+      << "PLE " << (ple_in_vram() ? "vram" : ple_store_->ram_mode_name()) << " "
       << double(ple_store_->table_bytes()) / kGiB << " GiB, "
       << "ctx " << options_.max_context << ", chunk " << options_.prefill_chunk << ", kv "
       << (options_.kv == kernels::QsaKvFormat::K8V4   ? "k8v4"

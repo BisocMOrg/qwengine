@@ -110,10 +110,12 @@ void HostRegion::release() noexcept {
     size_ = 0;
 }
 
-MappedHostBuffer::MappedHostBuffer(std::size_t bytes) {
+MappedHostBuffer::MappedHostBuffer(std::size_t bytes, bool write_combined) {
     if (bytes == 0) { throw std::invalid_argument("MappedHostBuffer size must be nonzero"); }
-    void* ptr       = nullptr;
-    cudaError_t err = cudaHostAlloc(&ptr, bytes, cudaHostAllocPortable | cudaHostAllocMapped);
+    void* ptr          = nullptr;
+    unsigned int flags = cudaHostAllocPortable | cudaHostAllocMapped;
+    if (write_combined) flags |= cudaHostAllocWriteCombined;
+    cudaError_t err = cudaHostAlloc(&ptr, bytes, flags);
     if (err != cudaSuccess) {
         throw std::runtime_error(std::string("cudaHostAlloc(mapped) of ") + std::to_string(bytes) +
                                  " bytes failed: " + cudaGetErrorString(err));

@@ -4,6 +4,10 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -14,6 +18,15 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#ifndef MAP_HUGE_SHIFT
+#define MAP_HUGE_SHIFT 26
+#endif
+#ifndef MAP_HUGE_2MB
+#define MAP_HUGE_2MB (21 << MAP_HUGE_SHIFT)
+#endif
+#ifndef MAP_HUGE_1GB
+#define MAP_HUGE_1GB (30 << MAP_HUGE_SHIFT)
+#endif
 
 namespace qwengine::io {
 namespace {
@@ -192,12 +205,173 @@ void PleStore::read_shard(int s, void* dst) const {
     ::close(fd);
 }
 
+const char* PleStore::ram_mode_name() const noexcept { return ram_mode_; }
+
+bool PleStore::try_load_ram(int read_threads) {
+    if (contiguous_base_ != nullptr) return true;
+    std::string mode = "auto";
+    if (const char* env = std::getenv("QWENGINE_PLE_RAM")) {
+        mode = env;
+    } else if (const char* env = std::getenv("QWENGINE_PLE_HUGETLB")) {
+        if (std::strcmp(env, "0") == 0) mode = "0";
+        else if (std::strcmp(env, "1") == 0) mode = "1g";
+    }
+    if (mode == "0" || mode == "off" || mode == "mmap") return false;
+
+    const std::size_t tbytes = static_cast<std::size_t>(table_bytes());
+    constexpr std::size_t k1G = std::size_t(1) << 30;
+    constexpr std::size_t k2M = std::size_t(2) << 20;
+    auto align_up = [](std::size_t v, std::size_t a) { return (v + a - 1) / a * a; };
+
+    void* addr         = MAP_FAILED;
+    std::size_t mbytes = 0;
+    const char* chosen = "mmap";
+
+    auto try_hugetlb = [&](std::size_t page_sz, int huge_flag, const char* label) -> bool {
+        const std::size_t sz = align_up(tbytes, page_sz);
+        void* p = ::mmap(nullptr, sz, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | huge_flag, -1, 0);
+        if (p != MAP_FAILED) {
+            addr   = p;
+            mbytes = sz;
+            chosen = label;
+            return true;
+        }
+        return false;
+    };
+
+    auto try_thp = [&]() -> bool {
+        const std::uint64_t avail = query_mem_available_bytes();
+        const std::uint64_t need  = static_cast<std::uint64_t>(tbytes) + (10ULL << 30);
+        if (mode != "thp" && avail < need) {
+            spdlog::info("PLE RAM THP skipped (MemAvailable {:.1f} GiB < {:.1f} GiB)",
+                         double(avail) / double(k1G), double(need) / double(k1G));
+            return false;
+        }
+        const std::size_t sz   = align_up(tbytes, k2M);
+        const std::size_t span = sz + k2M;
+        void* raw = ::mmap(nullptr, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (raw == MAP_FAILED) return false;
+        const auto base    = reinterpret_cast<std::uintptr_t>(raw);
+        const auto aligned = (base + k2M - 1) & ~(std::uintptr_t(k2M) - 1);
+        const std::size_t head = aligned - base;
+        const std::size_t tail = span - head - sz;
+        if (head) ::munmap(raw, head);
+        if (tail) ::munmap(reinterpret_cast<void*>(aligned + sz), tail);
+        addr   = reinterpret_cast<void*>(aligned);
+        mbytes = sz;
+        chosen = "thp-2M";
+        ::madvise(addr, mbytes, MADV_HUGEPAGE);
+        return true;
+    };
+
+    bool ok = false;
+    if (mode == "1g" || mode == "hugetlb") {
+        ok = try_hugetlb(k1G, MAP_HUGE_1GB, "hugetlb-1G");
+    } else if (mode == "2m") {
+        ok = try_hugetlb(k2M, MAP_HUGE_2MB, "hugetlb-2M");
+    } else if (mode == "thp") {
+        ok = try_thp();
+    } else {
+        ok = try_hugetlb(k1G, MAP_HUGE_1GB, "hugetlb-1G") ||
+             try_hugetlb(k2M, MAP_HUGE_2MB, "hugetlb-2M") ||
+             try_thp();
+    }
+    if (!ok || addr == MAP_FAILED) {
+        spdlog::info("PLE contiguous RAM ({}) unavailable; staying on mmap", mode);
+        return false;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::unordered_map<std::string, int> fds;
+    std::vector<int> shard_fd(kNgramShards, -1);
+    try {
+        for (int s = 0; s < kNgramShards; ++s) {
+            const std::string key = shard_locs_[std::size_t(s)].path.string();
+            auto it = fds.find(key);
+            if (it == fds.end()) {
+                const int fd = ::open(key.c_str(), O_RDONLY);
+                if (fd < 0) {
+                    throw std::runtime_error("PleStore: cannot open " + key + ": " +
+                                             std::strerror(errno));
+                }
+                ::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+                it = fds.emplace(key, fd).first;
+            }
+            shard_fd[std::size_t(s)] = it->second;
+        }
+
+        const int nthreads = std::clamp(read_threads > 0 ? read_threads : 8, 1, 8);
+        std::atomic<int> next_shard{0};
+        std::mutex err_mu;
+        std::exception_ptr first_err;
+        const std::size_t sbytes = static_cast<std::size_t>(shard_bytes());
+        auto* dst_base           = static_cast<std::uint8_t*>(addr);
+
+        std::vector<std::thread> loaders;
+        loaders.reserve(static_cast<std::size_t>(nthreads));
+        for (int w = 0; w < nthreads; ++w) {
+            loaders.emplace_back([&] {
+                try {
+                    for (;;) {
+                        const int s = next_shard.fetch_add(1, std::memory_order_relaxed);
+                        if (s >= kNgramShards) break;
+                        const ShardLocation& loc = shard_locs_[std::size_t(s)];
+                        pread_exact(shard_fd[std::size_t(s)],
+                                    dst_base + static_cast<std::size_t>(s) * sbytes,
+                                    static_cast<std::size_t>(loc.bytes), loc.offset,
+                                    loc.path.string());
+                    }
+                } catch (...) {
+                    std::lock_guard lock(err_mu);
+                    if (!first_err) first_err = std::current_exception();
+                }
+            });
+        }
+        for (auto& t : loaders) t.join();
+        for (const auto& [_, fd] : fds) ::close(fd);
+        if (first_err) std::rethrow_exception(first_err);
+    } catch (...) {
+        for (const auto& [_, fd] : fds) ::close(fd);
+        ::munmap(addr, mbytes);
+        throw;
+    }
+
+    stop_prewarm();
+    for (const auto& m : mappings_) {
+        if (m.addr && m.addr != MAP_FAILED) ::munmap(m.addr, m.length);
+    }
+    mappings_.clear();
+
+    ram_base_        = addr;
+    ram_bytes_       = mbytes;
+    contiguous_base_ = static_cast<const std::uint8_t*>(addr);
+    ram_mode_        = chosen;
+    const std::size_t sbytes = static_cast<std::size_t>(shard_bytes());
+    for (int s = 0; s < kNgramShards; ++s) {
+        shard_base_[std::size_t(s)] = contiguous_base_ + static_cast<std::size_t>(s) * sbytes;
+    }
+
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    spdlog::info("loaded PLE table into contiguous {} RAM ({:.2f} GiB in {:.2f} s, {:.2f} GB/s)",
+                 chosen, double(tbytes) / double(k1G), secs,
+                 secs > 0.0 ? (double(tbytes) / 1e9) / secs : 0.0);
+    return true;
+}
+
 void PleStore::release_host_mappings() {
     stop_prewarm();
     for (const auto& m : mappings_) {
         if (m.addr && m.addr != MAP_FAILED) ::munmap(m.addr, m.length);
     }
     mappings_.clear();
+    if (ram_base_ && ram_base_ != MAP_FAILED) {
+        ::munmap(ram_base_, ram_bytes_);
+    }
+    ram_base_        = nullptr;
+    ram_bytes_       = 0;
+    contiguous_base_ = nullptr;
+    ram_mode_        = "mmap";
     std::fill(shard_base_.begin(), shard_base_.end(), nullptr);
 }
 
@@ -301,27 +475,48 @@ void PleStore::stop_gather_pool() {
 void PleStore::gather_slice(const std::uint64_t* ids, std::uint8_t* staging, std::size_t begin,
                             std::size_t end) const noexcept {
     constexpr std::size_t kPrefetchAhead = 8;
-    const std::uint64_t sr               = params_.shard_rows;
-    const auto row_ptr = [&](std::size_t i) -> const std::uint8_t* {
-        const std::uint64_t row   = ids[i];
-        const std::uint64_t shard = row / sr;
-        const std::uint64_t local = row - shard * sr;
-        return shard_base_[static_cast<std::size_t>(shard)] + local * kNgramRowBytes;
-    };
-    const std::size_t pre_end = std::min(end, begin + kPrefetchAhead);
-    for (std::size_t i = begin; i < pre_end; ++i) {
-        const std::uint8_t* p = row_ptr(i);
-        __builtin_prefetch(p, 0, 0);
-        __builtin_prefetch(p + 64, 0, 0);
-    }
-    for (std::size_t i = begin; i < end; ++i) {
-        if (i + kPrefetchAhead < end) {
-            const std::uint8_t* p = row_ptr(i + kPrefetchAhead);
+    const std::uint8_t* const cbase      = contiguous_base_;
+    if (cbase != nullptr) {
+        const std::size_t pre_end = std::min(end, begin + kPrefetchAhead);
+        for (std::size_t i = begin; i < pre_end; ++i) {
+            const std::uint8_t* p = cbase + (ids[i] << 7);
             __builtin_prefetch(p, 0, 0);
             __builtin_prefetch(p + 64, 0, 0);
         }
-        std::memcpy(staging + i * kNgramRowBytes, row_ptr(i), kNgramRowBytes);
+        for (std::size_t i = begin; i < end; ++i) {
+            if (i + kPrefetchAhead < end) {
+                const std::uint8_t* p = cbase + (ids[i + kPrefetchAhead] << 7);
+                __builtin_prefetch(p, 0, 0);
+                __builtin_prefetch(p + 64, 0, 0);
+            }
+            std::memcpy(staging + (i << 7), cbase + (ids[i] << 7), kNgramRowBytes);
+        }
+    } else {
+        const std::uint64_t sr = params_.shard_rows;
+        const auto row_ptr = [&](std::size_t i) -> const std::uint8_t* {
+            const std::uint64_t row   = ids[i];
+            const std::uint64_t shard = row / sr;
+            const std::uint64_t local = row - shard * sr;
+            return shard_base_[static_cast<std::size_t>(shard)] + (local << 7);
+        };
+        const std::size_t pre_end = std::min(end, begin + kPrefetchAhead);
+        for (std::size_t i = begin; i < pre_end; ++i) {
+            const std::uint8_t* p = row_ptr(i);
+            __builtin_prefetch(p, 0, 0);
+            __builtin_prefetch(p + 64, 0, 0);
+        }
+        for (std::size_t i = begin; i < end; ++i) {
+            if (i + kPrefetchAhead < end) {
+                const std::uint8_t* p = row_ptr(i + kPrefetchAhead);
+                __builtin_prefetch(p, 0, 0);
+                __builtin_prefetch(p + 64, 0, 0);
+            }
+            std::memcpy(staging + (i << 7), row_ptr(i), kNgramRowBytes);
+        }
     }
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_sfence();
+#endif
 }
 
 void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHistory& history,
@@ -339,21 +534,42 @@ void PleStore::gather_tokens(const std::int32_t* tokens, int T, const NgramHisto
         ids = heap_ids.data();
     }
     ngram_row_ids(params_, tokens, T, history, ids);
-    const std::uint64_t sr = params_.shard_rows;
     if (T <= kStackMaxT) {
-        for (std::size_t i = 0; i < n; ++i) {
-            const std::uint64_t row   = ids[i];
-            const std::uint64_t shard = row / sr;
-            const std::uint64_t local = row - shard * sr;
-            const std::uint8_t* src =
-                shard_base_[static_cast<std::size_t>(shard)] + local * kNgramRowBytes;
-            stack_ptrs[i] = src;
-            __builtin_prefetch(src, 0, 0);
-            __builtin_prefetch(src + 64, 0, 0);
+        if (const std::uint8_t* const cbase = contiguous_base_; cbase != nullptr) {
+            constexpr std::size_t kPrefetchAhead = 8;
+            const std::size_t pre_end            = std::min(n, kPrefetchAhead);
+            for (std::size_t i = 0; i < pre_end; ++i) {
+                const std::uint8_t* p = cbase + (ids[i] << 7);
+                __builtin_prefetch(p, 0, 0);
+                __builtin_prefetch(p + 64, 0, 0);
+            }
+            for (std::size_t i = 0; i < n; ++i) {
+                if (i + kPrefetchAhead < n) {
+                    const std::uint8_t* p = cbase + (ids[i + kPrefetchAhead] << 7);
+                    __builtin_prefetch(p, 0, 0);
+                    __builtin_prefetch(p + 64, 0, 0);
+                }
+                std::memcpy(staging + (i << 7), cbase + (ids[i] << 7), kNgramRowBytes);
+            }
+        } else {
+            const std::uint64_t sr = params_.shard_rows;
+            for (std::size_t i = 0; i < n; ++i) {
+                const std::uint64_t row   = ids[i];
+                const std::uint64_t shard = row / sr;
+                const std::uint64_t local = row - shard * sr;
+                const std::uint8_t* src =
+                    shard_base_[static_cast<std::size_t>(shard)] + (local << 7);
+                stack_ptrs[i] = src;
+                __builtin_prefetch(src, 0, 0);
+                __builtin_prefetch(src + 64, 0, 0);
+            }
+            for (std::size_t i = 0; i < n; ++i) {
+                std::memcpy(staging + (i << 7), stack_ptrs[i], kNgramRowBytes);
+            }
         }
-        for (std::size_t i = 0; i < n; ++i) {
-            std::memcpy(staging + i * kNgramRowBytes, stack_ptrs[i], kNgramRowBytes);
-        }
+#if defined(__x86_64__) || defined(_M_X64)
+        _mm_sfence();
+#endif
     } else if (T >= kParallelMinT) {
         ensure_gather_pool();
         {
