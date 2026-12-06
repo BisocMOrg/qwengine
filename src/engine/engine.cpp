@@ -479,7 +479,7 @@ void Engine::Impl::process(RequestState& rq) {
                                std::to_string(full_capacity));
     }
 
-    // Per-request Looped-Qwen4 mode selection with graceful T=1 fallback when prompt exceeds loop_ctx.
+    // Per-request Looped-Qwen4 mode selection with strict loop_ctx capacity enforcement.
     std::int32_t req_passes =
         rq.options.execution.loop_passes.value_or(default_loop_passes_);
     float req_omega =
@@ -493,11 +493,11 @@ void Engine::Impl::process(RequestState& rq) {
     if (req_omega < -1.0f || req_omega > 1.0f) {
         throw RequestError(RequestErrorKind::InvalidRequest, "loop_cd_omega must be in [-1, 1]");
     }
-    if (req_passes >= 2 && loop_capacity < full_capacity && n + 1024 >= loop_capacity) {
-        spdlog::info("loop_passes={} prompt ({} tokens) exceeds loop_ctx ({}); falling back to T=1",
-                     req_passes, n, loop_capacity);
-        req_passes = 1;
-        req_omega  = 0.0f;
+    if (req_passes >= 2 && n >= loop_capacity) {
+        throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                           "prompt of " + std::to_string(n) + " tokens exceeds loop_passes=" +
+                               std::to_string(req_passes) + " context capacity " +
+                               std::to_string(loop_capacity));
     }
     const std::int32_t capacity     = (req_passes >= 2) ? loop_capacity : full_capacity;
     const std::uint32_t requested   = rq.options.execution.requested_output_tokens;
