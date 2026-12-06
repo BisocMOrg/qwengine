@@ -58,6 +58,11 @@ void HttpServer::RequestLifecycle::done(const GenerationOutcome& outcome) {
         outcome.reasoning_tokens, outcome.tool_calls.size(), m.ttft_seconds, m.prefill_seconds,
         decode_rate, m.speculative_accepted_tokens, m.speculative_draft_tokens,
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started_).count());
+    if (outcome.tool_call_parse.marker_seen && outcome.tool_calls.empty()) {
+        owner_->logger_->warn("request {} tool_call fallback reason={}", id_,
+                              qwengine::tool_call_parse_fallback_reason_name(
+                                  outcome.tool_call_parse.fallback_reason));
+    }
 }
 
 void HttpServer::RequestLifecycle::failure(const std::string& reason) {

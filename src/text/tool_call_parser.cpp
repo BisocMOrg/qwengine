@@ -18,12 +18,14 @@ using NormalizationPolicy = Contract::NormalizationPolicy;
 using SchemaType          = Contract::SchemaType;
 using TypeSet             = Contract::TypeSet;
 
-constexpr std::string_view kToolOpen      = "<tool_call>";
-constexpr std::string_view kToolClose     = "</tool_call>";
-constexpr std::string_view kFunctionOpen  = "<function=";
-constexpr std::string_view kFunctionClose = "</function>";
-constexpr std::string_view kParamOpen     = "<parameter=";
-constexpr std::string_view kParamClose    = "</parameter>";
+constexpr std::string_view kToolOpen            = "<tool_call>";
+constexpr std::string_view kToolClose           = "</tool_call>";
+constexpr std::string_view kFunctionOpen        = "<function=";
+constexpr std::string_view kFunctionClose       = "</function>";
+constexpr std::string_view kFunctionClosePrefix = "</function";
+constexpr std::string_view kParamOpen           = "<parameter=";
+constexpr std::string_view kParamClose          = "</parameter>";
+constexpr std::string_view kParamClosePrefix    = "</parameter";
 
 struct RawParameter {
     std::string_view name;
@@ -411,8 +413,9 @@ NormalizedParameter normalize_parameter(std::string_view encoded_value,
 class QwenToolRegionParser {
 public:
     QwenToolRegionParser(std::string_view text, std::size_t max_name_length,
-                         const Contract& contract)
-        : text_(text), max_name_length_(max_name_length), contract_(contract) {}
+                         const Contract& contract, bool tolerant = false)
+        : text_(text), max_name_length_(max_name_length), contract_(contract),
+          tolerant_(tolerant) {}
 
     FallbackReason parse(std::vector<RawToolCall>& calls) const {
         std::size_t pos = 0;
@@ -440,13 +443,36 @@ private:
         return true;
     }
 
+    bool is_truncated_function_close_at(std::size_t pos) const {
+        if (!starts_with_at(text_, pos, kFunctionClosePrefix)) { return false; }
+        const std::size_t after_prefix = pos + kFunctionClosePrefix.size();
+        if (after_prefix < text_.size() && text_[after_prefix] == '>') { return false; }
+        std::size_t after = after_prefix;
+        skip_format_whitespace(text_, after);
+        return after == text_.size() || starts_with_at(text_, after, kToolClose) ||
+               starts_with_at(text_, after, kToolOpen);
+    }
+
+    bool consume_function_close(std::size_t& pos) const {
+        if (consume(pos, kFunctionClose)) { return true; }
+        if (tolerant_ && is_truncated_function_close_at(pos)) {
+            pos += kFunctionClosePrefix.size();
+            return true;
+        }
+        return false;
+    }
+
     FallbackReason parse_tool_call(std::size_t& pos, RawToolCall& call) const {
         if (!consume(pos, kToolOpen)) { return FallbackReason::MalformedStructure; }
         skip_format_whitespace(text_, pos);
         const FallbackReason failure = parse_function(pos, call);
         if (failure != FallbackReason::None) { return failure; }
         skip_format_whitespace(text_, pos);
-        return consume(pos, kToolClose) ? FallbackReason::None : FallbackReason::MalformedStructure;
+        if (consume(pos, kToolClose)) { return FallbackReason::None; }
+        if (tolerant_ && (pos == text_.size() || starts_with_at(text_, pos, kToolOpen))) {
+            return FallbackReason::None;
+        }
+        return FallbackReason::MalformedStructure;
     }
 
     FallbackReason parse_function(std::size_t& pos, RawToolCall& call) const {
@@ -468,7 +494,10 @@ private:
 
         for (;;) {
             skip_format_whitespace(text_, pos);
-            if (consume(pos, kFunctionClose)) { return FallbackReason::None; }
+            if (consume_function_close(pos)) { return FallbackReason::None; }
+            if (tolerant_ && starts_with_at(text_, pos, kToolClose)) {
+                return FallbackReason::None;
+            }
             const FallbackReason failure = parse_parameter(pos, call);
             if (failure != FallbackReason::None) { return failure; }
         }
@@ -489,12 +518,13 @@ private:
 
         const std::size_t value_begin = name_end + 1;
         std::size_t value_end         = 0;
-        if (!find_parameter_close(value_begin, value_end)) {
+        std::size_t close_len         = 0;
+        if (!find_parameter_close(value_begin, value_end, close_len)) {
             return FallbackReason::MalformedStructure;
         }
         call.parameters.push_back(RawParameter{
             .name = name, .value = text_.substr(value_begin, value_end - value_begin)});
-        pos = value_end + kParamClose.size();
+        pos = value_end + close_len;
         return FallbackReason::None;
     }
 
@@ -513,12 +543,76 @@ private:
         return false;
     }
 
-    bool find_parameter_close(std::size_t value_begin, std::size_t& value_end) const {
+    bool find_next_param_close(std::size_t scan, std::size_t& close_pos,
+                               std::size_t& close_len) const {
+        if (!tolerant_) {
+            const std::size_t close = text_.find(kParamClose, scan);
+            if (close == std::string_view::npos) { return false; }
+            close_pos = close;
+            close_len = kParamClose.size();
+            return true;
+        }
+        std::size_t candidate = text_.find(kParamClosePrefix, scan);
+        while (candidate != std::string_view::npos) {
+            const std::size_t after_prefix = candidate + kParamClosePrefix.size();
+            if (after_prefix < text_.size() && text_[after_prefix] == '>') {
+                close_pos = candidate;
+                close_len = kParamClose.size();
+                return true;
+            }
+            std::size_t after = after_prefix;
+            skip_format_whitespace(text_, after);
+            if (after == text_.size() || starts_with_at(text_, after, kFunctionClose) ||
+                is_truncated_function_close_at(after) ||
+                starts_with_at(text_, after, kParamOpen) ||
+                starts_with_at(text_, after, kToolClose)) {
+                close_pos = candidate;
+                close_len = kParamClosePrefix.size();
+                return true;
+            }
+            candidate = text_.find(kParamClosePrefix, candidate + 1);
+        }
+        return false;
+    }
+
+    std::size_t find_function_boundary(std::size_t scan) const {
+        std::size_t candidate = text_.find(kFunctionClosePrefix, scan);
+        while (candidate != std::string_view::npos) {
+            const std::size_t after_prefix = candidate + kFunctionClosePrefix.size();
+            const bool has_gt = after_prefix < text_.size() && text_[after_prefix] == '>';
+            std::size_t after = has_gt ? (after_prefix + 1) : after_prefix;
+            skip_format_whitespace(text_, after);
+            if (after == text_.size() || starts_with_at(text_, after, kToolClose) ||
+                starts_with_at(text_, after, kToolOpen)) {
+                return candidate;
+            }
+            candidate = text_.find(kFunctionClosePrefix, candidate + 1);
+        }
+        return std::string_view::npos;
+    }
+
+    bool find_parameter_close(std::size_t value_begin, std::size_t& value_end,
+                              std::size_t& close_len) const {
         std::size_t depth = 1;
         std::size_t scan  = value_begin;
         for (;;) {
-            const std::size_t close = text_.find(kParamClose, scan);
-            if (close == std::string_view::npos) { return false; }
+            std::size_t close     = std::string_view::npos;
+            std::size_t match_len = 0;
+            const bool found      = find_next_param_close(scan, close, match_len);
+
+            if (tolerant_ && depth == 1) {
+                const std::size_t fn_boundary = find_function_boundary(scan);
+                if (fn_boundary != std::string_view::npos && (!found || fn_boundary < close)) {
+                    std::size_t nested_open_end = 0;
+                    if (!find_parameter_open_before(scan, fn_boundary, nested_open_end)) {
+                        value_end = fn_boundary;
+                        close_len = 0;
+                        return true;
+                    }
+                }
+            }
+
+            if (!found) { return false; }
 
             std::size_t nested_open_end = 0;
             if (find_parameter_open_before(scan, close, nested_open_end)) {
@@ -530,15 +624,17 @@ private:
             --depth;
             if (depth == 0) {
                 value_end = close;
+                close_len = match_len;
                 return true;
             }
-            scan = close + kParamClose.size();
+            scan = close + match_len;
         }
     }
 
     std::string_view text_;
     std::size_t max_name_length_;
     const Contract& contract_;
+    bool tolerant_ = false;
 };
 
 GeneratedToolCall normalize_raw_tool_call(const RawToolCall& raw, const Contract& contract,
@@ -608,8 +704,17 @@ ParsedToolCallOutput parse_qwen_tool_call_output(const std::string& text,
 
     std::vector<RawToolCall> raw_calls;
     const std::string_view tool_region = std::string_view(text).substr(first);
-    const QwenToolRegionParser parser(tool_region, max_tool_name_length, contract);
-    const FallbackReason failure = parser.parse(raw_calls);
+    const QwenToolRegionParser parser(tool_region, max_tool_name_length, contract, false);
+    FallbackReason failure = parser.parse(raw_calls);
+    if (failure == FallbackReason::MalformedStructure) {
+        std::vector<RawToolCall> recovered_calls;
+        const QwenToolRegionParser tolerant_parser(tool_region, max_tool_name_length, contract,
+                                                   true);
+        if (tolerant_parser.parse(recovered_calls) == FallbackReason::None) {
+            raw_calls = std::move(recovered_calls);
+            failure   = FallbackReason::None;
+        }
+    }
     if (failure != FallbackReason::None) {
         out.diagnostics.fallback_reason = failure;
         return fallback(text, out.diagnostics);

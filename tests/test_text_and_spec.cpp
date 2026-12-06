@@ -5,6 +5,7 @@
 #include "serve/cli_common.h"
 #include "text/frontend.h"
 #include "text/output_session.h"
+#include "text/tool_call_parser.h"
 
 #include <filesystem>
 #include <iostream>
@@ -107,6 +108,37 @@ void test_qwen4_frontend_if_present() {
     require(calls.size() == 1 && calls[0].name == "get_weather", "tool call parse failed");
     require(calls[0].arguments_json.find("NYC") != std::string::npos, "tool call args mismatch");
 
+    // 3b. OutputSession recovers </parameter</function> emitted across tokenized chunks.
+    {
+        PromptInput in_bash;
+        in_bash.messages.push_back({ChatRole::User, "Run npm test"});
+        in_bash.options.tool_jsons.push_back(
+            R"({"type":"function","function":{"name":"bash","description":"Run shell","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"}},"required":["command"]}}})");
+        auto p_bash = fe.prepare(in_bash);
+        auto sess_b = fe.make_output_session(p_bash, StopPolicy{}, OutputOptions{}, ThinkingControlOptions{});
+        const std::string sim_b =
+            "Running tests.</think><tool_call>\n<function=bash>\n<parameter=command>\n"
+            "npm test 2>&1 | Select-Object -Last 15\n</parameter>\n<parameter=timeout>\n"
+            "120000\n</parameter</function>\n</tool_call><|im_end|>";
+        auto ids_b = fe.tokenize_text(sim_b);
+        std::string r_b, c_b;
+        for (std::size_t i = 0; i < ids_b.size(); i += 4) {
+            const std::size_t n = std::min<std::size_t>(4, ids_b.size() - i);
+            auto dec = sess_b.preview_model(std::span<const TokenId>(ids_b.data() + i, n), 128, FinishReason::OutputLimit);
+            for (const auto& delta : sess_b.commit_preview()) {
+                (delta.channel == OutputChannel::Reasoning ? r_b : c_b) += delta.text;
+            }
+            if (dec.finished()) break;
+        }
+        auto calls_b = sess_b.take_tool_calls();
+        require(r_b == "Running tests.", "recovered reasoning mismatch");
+        require(c_b.empty(), "recovered content must not leak raw xml");
+        require(calls_b.size() == 1 && calls_b[0].name == "bash", "recovered OutputSession tool call failed");
+        require(calls_b[0].arguments_json ==
+                    R"({"command":"npm test 2>&1 | Select-Object -Last 15","timeout":120000})",
+                "recovered OutputSession args mismatch");
+    }
+
     // 4. Explicit temperature=0 clears default non-thinking presence_penalty unless explicitly set.
     {
         SamplingOverrides ov_def{};
@@ -130,10 +162,108 @@ void test_qwen4_frontend_if_present() {
 
 }  // namespace
 
+
+void test_tool_call_xml_recovery() {
+    const std::vector<std::string> tools = {
+        R"({"type":"function","function":{"name":"bash","description":"Run shell command","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"integer"}},"required":["command"]}}})",
+        R"({"type":"function","function":{"name":"write","description":"Write file","parameters":{"type":"object","properties":{"content":{"type":"string"}},"required":["content"]}}})",
+    };
+    auto contract = text::build_tool_call_output_contract(tools, true);
+    require(contract != nullptr, "tool contract built");
+
+    // 1. Truncated </parameter missing '>' before </function> (</parameter</function>).
+    {
+        const std::string raw =
+            "<tool_call>\n<function=bash>\n<parameter=command>\nnpm test 2>&1 | Select-Object -Last 15\n"
+            "</parameter>\n<parameter=timeout>\n120000\n</parameter</function>\n</tool_call>";
+        auto out = text::parse_qwen_tool_call_output(raw, 64, *contract);
+        require(out.is_tool_call_response && out.tool_calls.size() == 1,
+                "recover </parameter</function>");
+        require(out.tool_calls[0].name == "bash", "recovered tool name");
+        require(out.tool_calls[0].arguments_json ==
+                    R"({"command":"npm test 2>&1 | Select-Object -Last 15","timeout":120000})",
+                "recovered arguments json");
+    }
+
+    // 2. Truncated </parameter missing '>' before next <parameter=...>.
+    {
+        const std::string raw =
+            "<tool_call>\n<function=bash>\n<parameter=command>\necho ok\n"
+            "</parameter<parameter=timeout>\n5000\n</parameter>\n</function>\n</tool_call>";
+        auto out = text::parse_qwen_tool_call_output(raw, 64, *contract);
+        require(out.is_tool_call_response && out.tool_calls.size() == 1,
+                "recover </parameter<parameter=...>");
+        require(out.tool_calls[0].arguments_json == R"({"command":"echo ok","timeout":5000})",
+                "recovered </parameter<parameter=...> args");
+    }
+
+    // 3. Missing </parameter> right before </function> (including multi-call).
+    {
+        const std::string raw =
+            "<tool_call>\n<function=bash>\n<parameter=command>\necho first\n</function>\n</tool_call>\n"
+            "<tool_call>\n<function=bash>\n<parameter=command>\necho second\n</parameter>\n</function>\n</tool_call>";
+        auto out = text::parse_qwen_tool_call_output(raw, 64, *contract);
+        require(out.is_tool_call_response && out.tool_calls.size() == 2,
+                "recover missing </parameter> before </function> in multi-call");
+        require(out.tool_calls[0].arguments_json == R"({"command":"echo first"})",
+                "first call args");
+        require(out.tool_calls[1].arguments_json == R"({"command":"echo second"})",
+                "second call args");
+    }
+
+    // 4. Missing </function> before </tool_call>, missing </tool_call> at EOF, truncated </function.
+    {
+        const std::string raw_no_fn =
+            "<tool_call>\n<function=bash>\n<parameter=command>\nls -la\n</parameter>\n</tool_call>";
+        auto out1 = text::parse_qwen_tool_call_output(raw_no_fn, 64, *contract);
+        require(out1.is_tool_call_response && out1.tool_calls.size() == 1,
+                "recover missing </function>");
+
+        const std::string raw_no_tc =
+            "<tool_call>\n<function=bash>\n<parameter=command>\nls -la\n</parameter>\n</function>";
+        auto out2 = text::parse_qwen_tool_call_output(raw_no_tc, 64, *contract);
+        require(out2.is_tool_call_response && out2.tool_calls.size() == 1,
+                "recover missing </tool_call> at EOF");
+
+        const std::string raw_trunc_fn =
+            "<tool_call>\n<function=bash>\n<parameter=command>\nls -la\n</parameter></function</tool_call>";
+        auto out3 = text::parse_qwen_tool_call_output(raw_trunc_fn, 64, *contract);
+        require(out3.is_tool_call_response && out3.tool_calls.size() == 1,
+                "recover truncated </function before </tool_call>");
+    }
+
+    // 5. Valid XML containing literal </parameter</function> inside code content stays exact via strict pass.
+    {
+        const std::string code = "const char* s = \"</parameter</function>\";\n// </function>\n// </tool_call>";
+        const std::string raw =
+            "<tool_call>\n<function=write>\n<parameter=content>\n" + code +
+            "\n</parameter>\n</function>\n</tool_call>";
+        auto out = text::parse_qwen_tool_call_output(raw, 64, *contract);
+        require(out.is_tool_call_response && out.tool_calls.size() == 1,
+                "strict pass preserves literal xml-like content");
+        require(out.tool_calls[0].arguments_json.find("</parameter</function>") != std::string::npos,
+                "literal </parameter</function> preserved verbatim");
+    }
+
+    // 6. Safety: mid-parameter truncation (e.g. max_tokens cut-off) must NOT be recovered.
+    {
+        const std::string truncated =
+            "<tool_call>\n<function=bash>\n<parameter=command>\nrm -rf /tmp/partial";
+        auto out = text::parse_qwen_tool_call_output(truncated, 64, *contract);
+        require(!out.is_tool_call_response && out.tool_calls.empty(),
+                "mid-parameter truncation must remain fallback");
+        require(out.diagnostics.fallback_reason == ToolCallParseFallbackReason::MalformedStructure,
+                "mid-parameter truncation fallback reason");
+    }
+
+    std::cout << "  tool-call XML recovery ok\n";
+}
+
 int main() {
     std::cout << "[test_text_and_spec]\n";
     test_reasoning_effort_and_cli();
     test_speculation_controller();
+    test_tool_call_xml_recovery();
     test_qwen4_frontend_if_present();
     std::cout << "PASS\n";
     return 0;
