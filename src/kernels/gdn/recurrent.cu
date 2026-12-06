@@ -95,13 +95,17 @@ void gdn_recurrent_record(const __nv_bfloat16* conv_out, const float* g, const f
 }
 
 void gdn_fold(const GdnStatePool& pool, const GdnRecords& records, const GdnStepControl* control,
-              std::int32_t width, cudaStream_t stream, std::int32_t ctas) {
+              std::int32_t width, cudaStream_t stream, std::int32_t ctas,
+              std::int32_t layer_begin, std::int32_t layer_end) {
     constexpr const char* kOp = "gdn_fold";
     require_pool(pool, 0, control, kOp);
     require(aligned(pool.conv, 16), kOp, "invalid conv state pool");
     require_records(records, kOp);
     require(width >= 1 && width <= gdn_dims::kMaxRecordWidth, kOp, "width must be 1..16");
     require(ctas >= 0, kOp, "ctas must be non-negative");
+    require(layer_begin >= 0 && layer_begin <= layer_end && layer_end <= gdn_dims::kLayers, kOp,
+            "invalid layer range");
+    if (layer_begin == layer_end) return;
     StagedParams p{};
     p.key_record   = records.key;
     p.value_record = records.value;
@@ -111,7 +115,10 @@ void gdn_fold(const GdnStatePool& pool, const GdnRecords& records, const GdnStep
     p.conv_state   = pool.conv;
     p.control      = control;
     p.width        = width;
-    const dim3 grid = ctas > 0 ? dim3(ctas) : dim3(gdn::kValueHeadCount, 1, gdn_dims::kLayers * gdn::kStateTiles);
+    p.layer_begin  = layer_begin;
+    p.layer_end    = layer_end;
+    const std::int32_t nlayers = layer_end - layer_begin;
+    const dim3 grid = ctas > 0 ? dim3(ctas) : dim3(gdn::kValueHeadCount, 1, nlayers * gdn::kStateTiles);
     CUDA_CHECK(pdl_launch(gdn::gdn_staged_kernel<StagedMode::Fold>, grid, kBlock, 0, stream, p));
 }
 

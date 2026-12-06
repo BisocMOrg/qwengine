@@ -158,7 +158,8 @@ void gdn_recurrent_record(const __nv_bfloat16* conv_out, const float* g, const f
 // background launch that leaves most SMs to concurrent work; 0 launches one CTA per tile. The
 // result does not depend on it.
 void gdn_fold(const GdnStatePool& pool, const GdnRecords& records, const GdnStepControl* control,
-              std::int32_t width, cudaStream_t stream, std::int32_t ctas = 0);
+              std::int32_t width, cudaStream_t stream, std::int32_t ctas = 0,
+              std::int32_t layer_begin = 0, std::int32_t layer_end = gdn_dims::kLayers);
 
 // Swaps control->source_slot and control->destination_slot (single-thread kernel).
 void gdn_swap_slots(GdnStepControl* control, cudaStream_t stream);

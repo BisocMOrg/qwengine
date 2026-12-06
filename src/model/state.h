@@ -1,10 +1,14 @@
 #pragma once
 
-// Persistent per-sequence device state: GDN recurrent/conv state and verify records, the QSA
-// paged KV caches and indexer state (12 main layers + the MTP layer), and the PLE conv state.
+// Persistent per-sequence device state: GDN recurrent/conv state and verify records (pass 0 plus
+// optional extra Looped-Qwen4 core passes), QSA paged KV caches and indexer state (10 main layers,
+// optional MTP layer, plus optional extra Looped-Qwen4 core QSA caches), PLE conv state, and
+// DFlash2 sliding-window KV ring buffers.
 #include "core/arena.h"
+#include "core/model_dims.h"
 #include "kernels/dflash/dflash.h"
 #include "kernels/gdn/gdn.h"
+#include "kernels/loop/loop.h"
 #include "kernels/qsa/qsa.h"
 
 #include <cuda_bf16.h>
@@ -19,13 +23,14 @@ namespace qwengine::model {
 
 // QSA cache index: main QSA layers 0..9 (layer / 4), MTP = 10.
 inline constexpr int32_t kQsaCaches = 11;
-inline constexpr int32_t kMtpCache = 10;
+inline constexpr int32_t kMtpCache  = 10;
 
 struct StateOptions {
   int32_t max_context = 131072;  // tokens (rounded up to whole 64-token pages)
   kernels::QsaKvFormat kv_format = kernels::QsaKvFormat::K8V8;
   bool has_mtp = true;
   bool has_dflash = false;
+  int32_t max_loop_passes = 1;  // 1 (stock), 2, or 3
 };
 
 struct QsaLayerState {
@@ -34,8 +39,6 @@ struct QsaLayerState {
   __nv_bfloat16* block_keys = nullptr;  // [capacity / 4][128]
 };
 
-// A position-major plane of the state: tokens < n occupy its first
-// ceil(n / 64) * 64 * bytes_per_token bytes.
 struct PositionRegion {
   std::size_t offset = 0;  // from the start of the state allocation
   std::size_t bytes = 0;
@@ -45,35 +48,35 @@ struct PositionRegion {
 class ModelState {
  public:
   static std::size_t device_bytes(const StateOptions& options);
-  // Every KV plane and indexer block-key array (address order).
   static std::vector<PositionRegion> position_regions(const StateOptions& options);
 
-  // `memory`: device_bytes(options) zero-filled, 256-byte aligned device bytes owned by the caller;
-  // null allocates them.
   explicit ModelState(const StateOptions& options, void* memory = nullptr);
   ModelState(const ModelState&) = delete;
   ModelState& operator=(const ModelState&) = delete;
 
-  // New sequence: zeroes everything outside position_regions (those are written before they
-  // are read, and their tails may hold elastic expert slots). GDN step control: source =
-  // destination = slot 0.
   void reset(cudaStream_t stream);
 
   [[nodiscard]] int32_t capacity() const noexcept { return capacity_; }
   [[nodiscard]] int32_t max_blocks() const noexcept { return capacity_ / 4; }
   [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
   [[nodiscard]] kernels::QsaKvFormat kv_format() const noexcept { return options_.kv_format; }
+  [[nodiscard]] int32_t max_loop_passes() const noexcept { return max_loop_passes_; }
 
-  // GDN: one state slot (the verify fold commits in place, source == destination).
-  [[nodiscard]] const kernels::GdnStatePool& gdn_pool() const noexcept { return gdn_pool_; }
-  [[nodiscard]] const kernels::GdnRecords& gdn_records() const noexcept { return gdn_records_; }
+  // GDN: pass 0 = base layers 0..29, pass >= 1 = extra loop core passes (uses layers 9..20).
+  [[nodiscard]] const kernels::GdnStatePool& gdn_pool(int32_t pass = 0) const {
+    return gdn_pools_.at(std::size_t(pass));
+  }
+  [[nodiscard]] const kernels::GdnRecords& gdn_records(int32_t pass = 0) const {
+    return gdn_records_.at(std::size_t(pass));
+  }
   [[nodiscard]] kernels::GdnStepControl* gdn_control() const noexcept { return gdn_control_; }
-  [[nodiscard]] float* gdn_recurrent(int32_t gdn_layer) const;
-  [[nodiscard]] __nv_bfloat16* gdn_conv(int32_t gdn_layer) const;
+  [[nodiscard]] float* gdn_recurrent(int32_t gdn_layer, int32_t pass = 0) const;
+  [[nodiscard]] __nv_bfloat16* gdn_conv(int32_t gdn_layer, int32_t pass = 0) const;
 
   [[nodiscard]] const QsaLayerState& qsa(int32_t cache) const { return qsa_.at(std::size_t(cache)); }
+  [[nodiscard]] int32_t qsa_cache_index(int32_t layer, int32_t pass = 0) const;
 
-  // PLE conv state bf16 [9][10240] (oldest first).
+  // PLE conv state bf16 [9][8192] (oldest first).
   [[nodiscard]] __nv_bfloat16* ple_conv_state() const noexcept { return ple_state_; }
 
   // DFlash2 sliding-window KV ring buffers (BF16 [ring_cap][256] per layer).
@@ -85,8 +88,6 @@ class ModelState {
     return dflash_v_.at(std::size_t(layer));
   }
 
-  // Raw device regions for session snapshots: (pointer, bytes) of everything that is not
-  // position-addressed (GDN state image, PLE state, indexer rings, DFlash2 KV ring).
   struct Region {
     void* data;
     std::size_t bytes;
@@ -96,14 +97,16 @@ class ModelState {
  private:
   StateOptions options_;
   int32_t capacity_ = 0;
+  int32_t max_loop_passes_ = 1;
+  int32_t base_qsa_caches_ = kQsaCaches;
   int32_t num_qsa_caches_ = kQsaCaches;
-  DeviceBuffer buffer_;  // when the state owns its memory
+  DeviceBuffer buffer_;
   unsigned char* base_ = nullptr;
   std::size_t bytes_ = 0;
-  kernels::GdnStatePool gdn_pool_{};
-  kernels::GdnRecords gdn_records_{};
+  std::array<kernels::GdnStatePool, kernels::kLoopMaxPasses> gdn_pools_{};
+  std::array<kernels::GdnRecords, kernels::kLoopMaxPasses> gdn_records_{};
   kernels::GdnStepControl* gdn_control_ = nullptr;
-  std::array<QsaLayerState, kQsaCaches> qsa_{};
+  std::vector<QsaLayerState> qsa_;
   __nv_bfloat16* ple_state_ = nullptr;
   std::array<__nv_bfloat16*, kernels::kDflashLayers> dflash_k_{};
   std::array<__nv_bfloat16*, kernels::kDflashLayers> dflash_v_{};

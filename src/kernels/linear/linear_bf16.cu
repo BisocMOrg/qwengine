@@ -307,4 +307,15 @@ void linear_bf16(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& 
     e.finish(acc, tokens, weight.n, epilogue, stream);
 }
 
+void linear_bf16_gemm_raw(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& weight,
+                          void* out, bool out_is_f32, CublasLtContext* cublas, void* workspace,
+                          std::size_t workspace_bytes, cudaStream_t stream) {
+    if (tokens <= 0) return;
+    if (!cublas || !workspace || workspace_bytes < kCublasWorkspaceBytes) {
+        throw std::invalid_argument("linear_bf16_gemm_raw: cublas and >=32 MiB workspace required");
+    }
+    cublas_gemm(*cublas->impl(), x, tokens, weight, out, out_is_f32 ? CUDA_R_32F : CUDA_R_16BF,
+                workspace, stream);
+}
+
 } // namespace qwengine::kernels

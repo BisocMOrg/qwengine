@@ -5,6 +5,7 @@
 #include "kernels/dflash/dflash.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/head/head.h"
+#include "kernels/loop/loop.h"
 #include "kernels/ple/ple.h"
 #include "kernels/qsa/qsa.h"
 
@@ -115,7 +116,22 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
   w.selected = c.take<int32_t>(T * dims::kIndexerTopBlocks);
   w.counts = c.take<int32_t>(T);
   w.attn = c.take<__nv_bfloat16>(T * dims::kQsaAttnOut);
-  c.off = std::max(c.off, gdn_end);
+  const std::size_t qsa_end = c.off;
+  std::size_t loop_end = mixer_base;
+  if (o.has_loop) {
+    c.off = mixer_base;
+    const std::size_t cat_bytes = std::max<std::size_t>(
+        std::size_t(kernels::kLoopDecodeMaxT) * kernels::kLoopEntryInDim * sizeof(float),
+        T * kernels::kLoopEntryInDim * sizeof(__nv_bfloat16));
+    const std::size_t mid_bytes = std::max<std::size_t>(
+        std::size_t(kernels::kLoopDecodeMaxT) * kernels::kLoopRank * sizeof(float),
+        T * kernels::kLoopRank * sizeof(__nv_bfloat16));
+    w.loop_cat = c.bytes(cat_bytes);
+    w.loop_mid = c.bytes(mid_bytes);
+    w.loop_delta = c.take<float>(T * dims::kStreamHidden);
+    loop_end = c.off;
+  }
+  c.off = std::max({gdn_end, qsa_end, loop_end});
 
   w.router = c.take<float>(T * dims::kRouterRows);
   w.shared_h = c.take<__nv_bfloat16>(T * dims::kSharedInter);
@@ -174,6 +190,14 @@ Workspace carve(const WorkspaceOptions& o, unsigned char* base, std::size_t* tot
     w.dflash_supp_ids = c.take<int32_t>(kernels::kDflashMaxSupplement);
     w.dflash_supp_count = c.take<int32_t>(4);
     w.dflash_supp_logits = c.take<float>(S * kernels::kDflashMaxSupplement);
+  }
+
+  if (o.has_loop) {
+    w.loop_anchor = c.take<float>(T * dims::kStreamHidden);
+    w.loop_s0 = c.take<float>(T * dims::kStreamHidden);
+    w.loop_sprev = c.take<float>(T * dims::kStreamHidden);
+    w.loop_stats = c.take<float>(T * 8);
+    w.loop_cd_omega_dev = c.take<float>(4);
   }
 
   w.linear_ws_bytes = linear_ws_bytes(o);

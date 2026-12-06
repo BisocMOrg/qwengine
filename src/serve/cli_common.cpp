@@ -93,6 +93,15 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
         options.dflash_use_draft_head = true;
     } else if (arg == "--dflash-full-head") {
         options.dflash_use_draft_head = false;
+    } else if (arg == "--loop-dir" || arg == "--loop-adapter") {
+        options.loop_dir = value(arg == "--loop-dir" ? "--loop-dir" : "--loop-adapter");
+    } else if (arg == "--loop-passes") {
+        const int p = parse_nonnegative_int(value("--loop-passes"), "loop-passes");
+        if (p < 1 || p > 3) throw std::invalid_argument("--loop-passes must be 1, 2, or 3");
+        options.loop_passes = p;
+    } else if (arg == "--loop-cd-omega") {
+        options.loop_cd_omega =
+            parse_float_in(value("--loop-cd-omega"), "loop-cd-omega", -1.0F, 1.0F);
     } else if (arg == "--ctx") {
         options.max_context = parse_u32(value("--ctx"), "ctx");
     } else if (arg == "--prefill-chunk") {
@@ -161,6 +170,9 @@ std::string engine_flags_usage() {
     return "  --model-dir PATH          Qwen4-35B-A3B-NVFP4 directory (required; alias --pack)\n"
            "  --dflash-dir PATH         DFlash2 draft checkpoint dir (replaces MTP when set)\n"
            "  --dflash-full-head        use full 248K lm_head for DFlash2 unary top-16 (default: 32K + 512 supplement)\n"
+           "  --loop-dir PATH           Looped-Qwen4 v4 adapter dir or .safetensors (alias --loop-adapter)\n"
+           "  --loop-passes N           default loop passes: 1 (raw), 2, or 3 (default: max loaded)\n"
+           "  --loop-cd-omega F         default LoopCD-Hidden extrapolation weight [-1,1] (default 0.0)\n"
            "  --ctx N                   max context tokens (default 131072)\n"
            "  --prefill-chunk N         prefill chunk tokens, multiple of 8 (default 4096)\n"
            "  --spec auto|mtp|dflash|lookup|none  speculative decoding source (default auto)\n"

@@ -77,6 +77,10 @@ struct EngineOptions {
     // When set with backend=Auto or backend=DFlash, DFlash2 replaces MTP.
     std::filesystem::path dflash_dir;
     bool dflash_use_draft_head = true;
+    // Optional Looped-Qwen4-35B-A3B v4 adapter directory (mlx_t2/mlx_t3) or safetensors file.
+    std::filesystem::path loop_dir;
+    std::int32_t loop_passes = 0;      // 0 = auto (max loaded if loop_dir set, else 1)
+    float loop_cd_omega      = 0.0f;   // LoopCD-Hidden extrapolation weight [-1, 1]
     // Empty selects <model_dir>/tokenizer-compat/chat_template.jinja (or <model_dir>/chat_template.jinja).
     std::filesystem::path chat_template_path;
     int device                         = 0;
@@ -178,6 +182,9 @@ struct ExecutionOptions {
     std::uint32_t requested_output_tokens = 0;
     bool allow_prefix_reuse               = true;
     ThinkingControlOptions thinking;
+    // Per-request overrides when the engine was started with --loop-dir.
+    std::optional<std::int32_t> loop_passes;
+    std::optional<float> loop_cd_omega;
 };
 
 struct OutputOptions {

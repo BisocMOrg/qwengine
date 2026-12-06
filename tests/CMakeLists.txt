@@ -35,3 +35,13 @@ target_link_libraries(test_dflash2 PRIVATE
   qwengine_core
   CUDA::cudart)
 add_test(NAME dflash2 COMMAND test_dflash2)
+
+add_executable(test_loop_adapter test_loop_adapter.cu)
+qwengine_internal_includes(test_loop_adapter)
+target_link_libraries(test_loop_adapter PRIVATE
+  qwengine_model
+  qwengine_kernels_loop
+  qwengine_kernels_linear
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME loop_adapter COMMAND test_loop_adapter)

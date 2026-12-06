@@ -105,6 +105,8 @@ struct GenerationRequest {
     std::optional<bool> preserve_thinking;
     std::string chat_template_kwargs_json;
     SamplingParams sampling;
+    std::optional<int> loop_passes;
+    std::optional<float> loop_cd_omega;
 
     [[nodiscard]] bool uses_tools() const noexcept {
         return !tools.empty() && tool_choice.mode != ToolChoiceMode::None;

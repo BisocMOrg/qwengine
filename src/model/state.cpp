@@ -21,10 +21,22 @@ int32_t round_capacity(int32_t tokens) {
   return (tokens + page - 1) / page * page;
 }
 
+int32_t validate_loop_passes(int32_t p) {
+  if (p < 1 || p > kernels::kLoopMaxPasses) {
+    throw std::invalid_argument("max_loop_passes must be in [1, 3]");
+  }
+  return p;
+}
+
 struct Layout {
-  std::size_t gdn_pool = 0, gdn_records = 0, gdn_control = 0;
+  int32_t max_loop_passes = 1;
+  std::array<std::size_t, kernels::kLoopMaxPasses> gdn_pool{};
+  std::array<std::size_t, kernels::kLoopMaxPasses> gdn_records{};
+  std::size_t gdn_control = 0;
+  int32_t base_qsa = kQsaCaches;
   int32_t num_qsa = kQsaCaches;
-  std::array<std::size_t, kQsaCaches> kv{}, indexer{};
+  std::vector<std::size_t> kv;
+  std::vector<std::size_t> indexer;
   std::size_t ple = 0, dflash_ring = 0, dflash_ring_bytes = 0, total = 0;
   std::size_t gdn_pool_bytes = 0, kv_bytes = 0, indexer_bytes = 0;
 };
@@ -32,11 +44,19 @@ struct Layout {
 Layout layout(const StateOptions& o) {
   const int32_t cap = round_capacity(o.max_context);
   Layout l;
-  l.num_qsa = o.has_mtp ? kQsaCaches : kMtpCache;
+  l.max_loop_passes = validate_loop_passes(o.max_loop_passes);
+  l.base_qsa = o.has_mtp ? kQsaCaches : kMtpCache;
+  l.num_qsa = l.base_qsa + (l.max_loop_passes - 1) * kernels::kLoopQsaCount;
+  l.kv.resize(std::size_t(l.num_qsa), 0);
+  l.indexer.resize(std::size_t(l.num_qsa), 0);
+
   std::size_t off = 0;
   l.gdn_pool_bytes = kernels::gdn_state_pool_bytes(1);
-  l.gdn_pool = off;    off = align_up(off + l.gdn_pool_bytes);
-  l.gdn_records = off; off = align_up(off + kernels::gdn_records_bytes());
+  const std::size_t rec_bytes = kernels::gdn_records_bytes();
+  for (int p = 0; p < l.max_loop_passes; ++p) {
+    l.gdn_pool[std::size_t(p)] = off;    off = align_up(off + l.gdn_pool_bytes);
+    l.gdn_records[std::size_t(p)] = off; off = align_up(off + rec_bytes);
+  }
   l.gdn_control = off; off = align_up(off + sizeof(kernels::GdnStepControl));
   l.kv_bytes = kernels::qsa_kv_layer_bytes(o.kv_format, cap);
   l.indexer_bytes = kernels::indexer_state_bytes(cap);
@@ -68,7 +88,6 @@ std::vector<PositionRegion> ModelState::position_regions(const StateOptions& opt
   for (int i = 0; i < l.num_qsa; ++i) {
     for (const auto& p : planes)
       if (p.bytes) regions.push_back({l.kv[std::size_t(i)] + p.offset, p.bytes, p.bytes / std::size_t(cap)});
-    // Block keys: one 128-wide bf16 row per 4 tokens, after the 16-entry raw-key ring.
     const std::size_t keys = std::size_t(cap / 4) * 128 * 2;
     regions.push_back({l.indexer[std::size_t(i)] + align_up(16 * 128 * 2), keys, keys / std::size_t(cap)});
   }
@@ -78,6 +97,9 @@ std::vector<PositionRegion> ModelState::position_regions(const StateOptions& opt
 ModelState::ModelState(const StateOptions& options, void* memory)
     : options_(options), capacity_(round_capacity(options.max_context)) {
   const Layout l = layout(options);
+  max_loop_passes_ = l.max_loop_passes;
+  base_qsa_caches_ = l.base_qsa;
+  num_qsa_caches_ = l.num_qsa;
   bytes_ = l.total;
   if (memory) {
     base_ = static_cast<unsigned char*>(memory);
@@ -88,10 +110,14 @@ ModelState::ModelState(const StateOptions& options, void* memory)
   }
   auto* base = base_;
   gdn_pool_bytes_ = l.gdn_pool_bytes;
-  gdn_pool_ = kernels::gdn_state_pool_bind(base + l.gdn_pool, l.gdn_pool_bytes, 1);
-  gdn_records_ = kernels::gdn_records_bind(base + l.gdn_records, kernels::gdn_records_bytes());
+  for (int p = 0; p < max_loop_passes_; ++p) {
+    gdn_pools_[std::size_t(p)] =
+        kernels::gdn_state_pool_bind(base + l.gdn_pool[std::size_t(p)], l.gdn_pool_bytes, 1);
+    gdn_records_[std::size_t(p)] =
+        kernels::gdn_records_bind(base + l.gdn_records[std::size_t(p)], kernels::gdn_records_bytes());
+  }
   gdn_control_ = reinterpret_cast<kernels::GdnStepControl*>(base + l.gdn_control);
-  num_qsa_caches_ = l.num_qsa;
+  qsa_.resize(std::size_t(l.num_qsa));
   for (int i = 0; i < l.num_qsa; ++i) {
     QsaLayerState& q = qsa_[std::size_t(i)];
     q.kv = kernels::qsa_kv_cache_view(options.kv_format, base + l.kv[std::size_t(i)], capacity_);
@@ -129,19 +155,40 @@ void ModelState::reset(cudaStream_t stream) {
   CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
-float* ModelState::gdn_recurrent(int32_t gdn_layer) const {
-  return kernels::gdn_recurrent_state(gdn_pool_, 0, gdn_layer);
+float* ModelState::gdn_recurrent(int32_t gdn_layer, int32_t pass) const {
+  return kernels::gdn_recurrent_state(gdn_pool(pass), 0, gdn_layer);
 }
 
-__nv_bfloat16* ModelState::gdn_conv(int32_t gdn_layer) const {
-  return kernels::gdn_conv_state(gdn_pool_, 0, gdn_layer);
+__nv_bfloat16* ModelState::gdn_conv(int32_t gdn_layer, int32_t pass) const {
+  return kernels::gdn_conv_state(gdn_pool(pass), 0, gdn_layer);
+}
+
+int32_t ModelState::qsa_cache_index(int32_t layer, int32_t pass) const {
+  const int32_t qi = dims::qsa_index(layer);
+  if (pass == 0) return qi;
+  const int32_t local = qi - kernels::kLoopQsaBegin;
+  if (pass < 1 || pass >= max_loop_passes_ || local < 0 || local >= kernels::kLoopQsaCount) {
+    throw std::out_of_range("ModelState::qsa_cache_index: invalid (layer, pass)");
+  }
+  return base_qsa_caches_ + (pass - 1) * kernels::kLoopQsaCount + local;
 }
 
 std::vector<ModelState::Region> ModelState::snapshot_regions() const {
   std::vector<Region> r;
-  r.reserve(std::size_t(3 + num_qsa_caches_ + (options_.has_dflash ? 1 : 0)));
-  r.push_back({gdn_pool_.recurrent, kernels::gdn_state_slot_recurrent_bytes()});
-  r.push_back({gdn_pool_.conv, kernels::gdn_state_slot_conv_bytes()});
+  r.reserve(std::size_t(3 + 2 * (max_loop_passes_ - 1) + num_qsa_caches_ + (options_.has_dflash ? 1 : 0)));
+  r.push_back({gdn_pools_[0].recurrent, kernels::gdn_state_slot_recurrent_bytes()});
+  r.push_back({gdn_pools_[0].conv, kernels::gdn_state_slot_conv_bytes()});
+  // For extra loop passes, only the 12 core GDN layers [9..21) are active.
+  constexpr std::size_t kCoreGdnCount =
+      std::size_t(kernels::kLoopGdnEnd - kernels::kLoopGdnBegin);
+  constexpr std::size_t kCoreRecBytes =
+      kCoreGdnCount * kernels::gdn_dims::kRecurrentLayerElems * sizeof(float);
+  constexpr std::size_t kCoreConvBytes =
+      kCoreGdnCount * kernels::gdn_dims::kConvLayerElems * sizeof(__nv_bfloat16);
+  for (int p = 1; p < max_loop_passes_; ++p) {
+    r.push_back({gdn_recurrent(kernels::kLoopGdnBegin, p), kCoreRecBytes});
+    r.push_back({gdn_conv(kernels::kLoopGdnBegin, p), kCoreConvBytes});
+  }
   r.push_back({ple_state_, std::size_t(dims::kPleConvState) * dims::kStreamHidden * 2});
   for (int i = 0; i < num_qsa_caches_; ++i) {
     r.push_back({qsa_[std::size_t(i)].ring, 16 * 128 * 2});

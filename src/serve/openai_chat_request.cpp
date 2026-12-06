@@ -845,6 +845,16 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     output.generation.enable_thinking           = template_options.enable_thinking;
     output.generation.preserve_thinking         = template_options.preserve_thinking;
     output.generation.chat_template_kwargs_json = template_options.kwargs_json;
+    if (const std::optional<int> lp = optional_int(body, "loop_passes")) {
+        if (*lp < 1 || *lp > 3) { bad_request("loop_passes must be 1, 2, or 3", "loop_passes"); }
+        output.generation.loop_passes = *lp;
+    }
+    if (const std::optional<double> cd = get_number(body, "loop_cd_omega")) {
+        if (*cd < -1.0 || *cd > 1.0) {
+            bad_request("loop_cd_omega must be in [-1, 1]", "loop_cd_omega");
+        }
+        output.generation.loop_cd_omega = static_cast<float>(*cd);
+    }
     return output;
 }
 

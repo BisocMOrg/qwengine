@@ -171,6 +171,12 @@ void linear_bf16(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& 
                  const LinearEpilogueParams& epilogue, CublasLtContext* cublas, void* workspace,
                  std::size_t workspace_bytes, cudaStream_t stream);
 
+// Raw cuBLASLt BF16 GEMM (FP32 accumulation): out[tokens][n] = x[tokens][k] @ weight[n][k]^T.
+// Supports any 16-aligned (n, k) without shape registration. Requires workspace >= 32 MiB.
+void linear_bf16_gemm_raw(const __nv_bfloat16* x, std::int32_t tokens, const Bf16Weight& weight,
+                          void* out, bool out_is_f32, CublasLtContext* cublas, void* workspace,
+                          std::size_t workspace_bytes, cudaStream_t stream);
+
 // On-GPU startup quantization helpers.
 void quantize_bf16_to_fp8_row(const __nv_bfloat16* src, std::int32_t n, std::int32_t k,
                               std::uint8_t* codes, __nv_bfloat16* scales, cudaStream_t stream);

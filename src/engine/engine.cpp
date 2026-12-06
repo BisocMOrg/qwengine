@@ -217,6 +217,10 @@ private:
     std::unique_ptr<engine::SessionStore> sessions_;
     text::PromptLookup lookup_;
     std::vector<std::int32_t> seq_;
+    std::int32_t default_loop_passes_ = 1;
+    float default_loop_cd_omega_      = 0.0f;
+    std::int32_t active_loop_passes_  = 1;
+    float active_loop_cd_omega_       = 0.0f;
     RuntimeStats local_;
 };
 
@@ -300,6 +304,9 @@ void Engine::Impl::start_runtime() {
     ro.model_dir             = options.model_dir;
     ro.dflash_dir            = dflash ? dflash_dir : std::filesystem::path{};
     ro.dflash_use_draft_head = options.dflash_use_draft_head;
+    ro.loop_dir              = options.loop_dir;
+    ro.loop_passes           = options.loop_passes;
+    ro.loop_cd_omega         = options.loop_cd_omega;
     ro.max_context           = static_cast<std::int32_t>(options.max_context);
     ro.prefill_chunk         = static_cast<std::int32_t>(options.prefill_chunk);
     switch (options.kv_cache) {
@@ -317,7 +324,11 @@ void Engine::Impl::start_runtime() {
     ro.mtp          = mtp;
     ro.read_threads = options.read_threads;
 
-    rt_     = std::make_unique<model::ModelRuntime>(ro);
+    rt_                   = std::make_unique<model::ModelRuntime>(ro);
+    default_loop_passes_  = rt_->active_loop_passes();
+    default_loop_cd_omega_ = rt_->active_loop_cd_omega();
+    active_loop_passes_   = default_loop_passes_;
+    active_loop_cd_omega_ = default_loop_cd_omega_;
     runner_ = std::make_unique<model::StepRunner>(*rt_, options.use_cuda_graph, mtp,
                                                   /*logit_diagnostics=*/false, dflash);
     runner_->warmup_graphs();
@@ -352,7 +363,8 @@ void Engine::Impl::start_runtime() {
     memory.device_total_bytes   = total;
     memory.device_free_at_start = free_before;
     memory.dense_weight_bytes   =
-        rt_->weights().dense_vram_bytes() + rt_->dflash_weights().vram_bytes() + rt_->ple_vram_bytes();
+        rt_->weights().dense_vram_bytes() + rt_->dflash_weights().vram_bytes() +
+        rt_->loop_weights().vram_bytes() + rt_->ple_vram_bytes();
     memory.expert_weight_bytes  = rt_->weights().experts_vram_bytes();
     memory.state_bytes          = rt_->state().bytes();
     memory.workspace_bytes      = rt_->workspace_buffer().bytes();
@@ -480,6 +492,29 @@ void Engine::Impl::process(RequestState& rq) {
     sampling.frequency_penalty = rq.sampling.frequency_penalty;
     sampling.seed              = rq.sampling.seed;
     runner_->set_sampling(sampling);
+
+    // Per-request Looped-Qwen4 mode selection (clears prefix cache on mode switch).
+    const std::int32_t req_passes =
+        rq.options.execution.loop_passes.value_or(default_loop_passes_);
+    const float req_omega =
+        (req_passes >= 2) ? rq.options.execution.loop_cd_omega.value_or(default_loop_cd_omega_)
+                          : 0.0f;
+    if (!rt_->loop_weights().supports_passes(req_passes)) {
+        throw RequestError(RequestErrorKind::InvalidRequest,
+                           "requested loop_passes=" + std::to_string(req_passes) +
+                               " is not supported by loaded loop adapter");
+    }
+    if (req_omega < -1.0f || req_omega > 1.0f) {
+        throw RequestError(RequestErrorKind::InvalidRequest, "loop_cd_omega must be in [-1, 1]");
+    }
+    if (req_passes != active_loop_passes_ || req_omega != active_loop_cd_omega_) {
+        seq_.clear();
+        sessions_->clear();
+        active_loop_passes_   = req_passes;
+        active_loop_cd_omega_ = req_omega;
+        rt_->set_loop_mode(active_loop_passes_, active_loop_cd_omega_);
+        runner_->set_loop_passes(active_loop_passes_);
+    }
 
     // Session reuse.
     std::int32_t reused = 0;

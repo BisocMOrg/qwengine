@@ -61,6 +61,9 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
             dflash_weights_ =
                 DFlashWeights::load(options_.dflash_dir, stream_, options_.dense_bf16);
         }
+        if (!options_.loop_dir.empty()) {
+            loop_weights_ = LoopWeights::load(options_.loop_dir, stream_);
+        }
 
         if (options_.mtp || (has_dflash && options_.dflash_use_draft_head)) {
             const std::filesystem::path vocab_path = options_.model_dir / "draft-vocab.bin";
@@ -115,11 +118,12 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         ple_store_ = std::make_unique<io::PleStore>(sf, eos);
 
         StateOptions sopt;
-        sopt.max_context = options_.max_context;
-        sopt.kv_format   = options_.kv;
-        sopt.has_mtp     = options_.mtp;
-        sopt.has_dflash  = has_dflash;
-        state_           = std::make_unique<ModelState>(sopt);
+        sopt.max_context     = options_.max_context;
+        sopt.kv_format       = options_.kv;
+        sopt.has_mtp         = options_.mtp;
+        sopt.has_dflash      = has_dflash;
+        sopt.max_loop_passes = loop_weights_.max_passes();
+        state_               = std::make_unique<ModelState>(sopt);
 
         WorkspaceOptions wsopt;
         wsopt.max_tokens = options_.prefill_chunk;
@@ -127,6 +131,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         wsopt.max_blocks = (state_->capacity() + 3) / 4;
         wsopt.dense_bf16 = options_.dense_bf16;
         wsopt.has_dflash = has_dflash;
+        wsopt.has_loop   = loop_weights_.loaded();
         workspace_       = std::make_unique<WorkspaceBuffer>(wsopt);
 
         cublas_ = std::make_unique<kernels::CublasLtContext>();
@@ -224,8 +229,12 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     ctx.bg_stream        = bg_stream_;
     ctx.aux_stream       = aux_stream_;
     ctx.dflash           = has_dflash ? &dflash_weights_ : nullptr;
+    ctx.loop             = loop_weights_.loaded() ? &loop_weights_ : nullptr;
     forward_             = std::make_unique<Forward>(ctx);
 
+    const int32_t init_passes =
+        options_.loop_passes > 0 ? options_.loop_passes : loop_weights_.max_passes();
+    set_loop_mode(init_passes, options_.loop_cd_omega);
     reset_sequence();
     const double secs =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -245,6 +254,24 @@ ModelRuntime::~ModelRuntime() {
             cudaStreamDestroy(aux_stream_);
         }
         cudaStreamDestroy(stream_);
+    }
+}
+
+void ModelRuntime::set_loop_mode(int32_t passes, float cd_omega) {
+    if (!loop_weights_.supports_passes(passes)) {
+        throw std::invalid_argument("unsupported loop_passes=" + std::to_string(passes) +
+                                    " for loaded loop adapter");
+    }
+    if (cd_omega < -1.0f || cd_omega > 1.0f) {
+        throw std::invalid_argument("loop_cd_omega must be in [-1, 1]");
+    }
+    active_loop_passes_   = passes;
+    active_loop_cd_omega_ = (passes >= 2) ? cd_omega : 0.0f;
+    if (ws().loop_cd_omega_dev != nullptr) {
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+        CUDA_CHECK(cudaMemcpyAsync(ws().loop_cd_omega_dev, &active_loop_cd_omega_, sizeof(float),
+                                   cudaMemcpyHostToDevice, stream_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
 }
 
@@ -380,13 +407,14 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
         CUDA_CHECK(cudaStreamSynchronize(stream_));
         hooks->after_layer(-1, p0, T);
     }
-    for (int32_t l = 0; l < dims::kLayers; ++l) {
-        forward_->layer(l, io, stream_);
-        if (hooks && hooks->after_layer) {
+    std::function<void(int32_t)> after_cb;
+    if (hooks && hooks->after_layer) {
+        after_cb = [&](int32_t l) {
             CUDA_CHECK(cudaStreamSynchronize(stream_));
             hooks->after_layer(l, p0, T);
-        }
+        };
     }
+    forward_->run_all_layers(io, active_loop_passes_, stream_, after_cb);
     if (hooks && hooks->on_logits) {
         forward_->final_mixer(weights_.mixer(), w.X, T, w.mix, stream_);
         for (int32_t r0 = 0; r0 < T; r0 += options_.logit_rows) {
@@ -473,6 +501,10 @@ std::string ModelRuntime::summary() const {
       << ", mtp " << (options_.mtp ? "on" : "off");
     if (dflash_weights_.loaded()) {
         o << ", dflash2 " << double(dflash_weights_.vram_bytes()) / kGiB << " GiB";
+    }
+    if (loop_weights_.loaded()) {
+        o << ", loop T=" << active_loop_passes_ << " cd=" << active_loop_cd_omega_ << " ("
+          << double(loop_weights_.vram_bytes()) / double(1 << 20) << " MiB)";
     }
     return o.str();
 }

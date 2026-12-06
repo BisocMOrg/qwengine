@@ -6,6 +6,7 @@
 #include "kernels/gdn/gdn.h"
 #include "kernels/gr/gr.h"
 #include "kernels/head/head.h"
+#include "kernels/loop/loop.h"
 #include "kernels/mtp/mtp.h"
 #include "kernels/ple/ple.h"
 #include "kernels/qsa/qsa.h"
@@ -163,7 +164,7 @@ void Forward::ple(const StepIo& io, cudaStream_t s) {
                /*commit_state=*/io.pass != Pass::Verify, ws.ple_ws, ws.ple_ws_bytes, s);
 }
 
-void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s) {
+void Forward::gdn(int32_t l, const StepIo& io, int32_t loop_pass, cudaStream_t s) {
     Workspace& ws       = *ctx_.ws;
     ModelState& st      = *ctx_.state;
     const GdnWeights& w = ctx_.weights->layer(l).gdn;
@@ -178,25 +179,27 @@ void Forward::gdn(int32_t l, const StepIo& io, cudaStream_t s) {
     if (!aux) dense(ws.mix, T, w.ab, k::linear_store_f32(ws.ab), s);
     switch (io.pass) {
     case Pass::Prefill:
-        k::gdn_conv_prefill(ws.qkvz, w.conv.data, st.gdn_conv(gi), st.gdn_conv(gi), ws.conv_out, T, s);
+        k::gdn_conv_prefill(ws.qkvz, w.conv.data, st.gdn_conv(gi, loop_pass),
+                            st.gdn_conv(gi, loop_pass), ws.conv_out, T, s);
         k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s);
-        k::gdn_prefill(ws.conv_out, ws.g, ws.beta, st.gdn_recurrent(gi), st.gdn_recurrent(gi),
-                       ws.core, T, ws.gdn_ws, ws.gdn_ws_bytes, s);
+        k::gdn_prefill(ws.conv_out, ws.g, ws.beta, st.gdn_recurrent(gi, loop_pass),
+                       st.gdn_recurrent(gi, loop_pass), ws.core, T, ws.gdn_ws, ws.gdn_ws_bytes, s);
         break;
     case Pass::Decode:
-        k::gdn_conv_decode(ws.qkvz, w.conv.data, st.gdn_pool(), gi, st.gdn_control(), ws.conv_out, s);
+        k::gdn_conv_decode(ws.qkvz, w.conv.data, st.gdn_pool(loop_pass), gi, st.gdn_control(),
+                           ws.conv_out, s);
         if (aux) join_aux(s);
         else k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s);
-        k::gdn_recurrent_decode(ws.conv_out, ws.g, ws.beta, st.gdn_pool(), gi, st.gdn_control(),
-                                ws.core, s);
+        k::gdn_recurrent_decode(ws.conv_out, ws.g, ws.beta, st.gdn_pool(loop_pass), gi,
+                                st.gdn_control(), ws.core, s);
         break;
     case Pass::Verify:
-        k::gdn_conv_record(ws.qkvz, w.conv.data, st.gdn_pool(), gi, st.gdn_control(),
-                           st.gdn_records(), T, ws.conv_out, s);
+        k::gdn_conv_record(ws.qkvz, w.conv.data, st.gdn_pool(loop_pass), gi, st.gdn_control(),
+                           st.gdn_records(loop_pass), T, ws.conv_out, s);
         if (aux) join_aux(s);
         else k::gdn_gating(ws.ab, w.A_log.data, w.dt_bias.data, ws.g, ws.beta, T, s);
-        k::gdn_recurrent_record(ws.conv_out, ws.g, ws.beta, st.gdn_pool(), gi, st.gdn_control(),
-                                st.gdn_records(), T, ws.core, s);
+        k::gdn_recurrent_record(ws.conv_out, ws.g, ws.beta, st.gdn_pool(loop_pass), gi,
+                                st.gdn_control(), st.gdn_records(loop_pass), T, ws.core, s);
         break;
     }
     k::gdn_out_norm(ws.core, ws.qkvz + dims::kGdnConvChannels, dims::kGdnQkvzRows, w.norm.data,
@@ -323,12 +326,13 @@ void Forward::moe(const MoeWeights& w, int32_t l, float* X, const StepIo& io, cu
     }
 }
 
-void Forward::layer(int32_t l, const StepIo& io, cudaStream_t s) {
-    Workspace& ws       = *ctx_.ws;
+void Forward::layer(int32_t l, const StepIo& io, cudaStream_t s, int32_t loop_pass,
+                    bool capture_dflash) {
+    Workspace& ws         = *ctx_.ws;
     const LayerWeights& L = ctx_.weights->layer(l);
-    if (l == dims::kPleLayer) ple(io, s);
+    if (l == dims::kPleLayer && loop_pass == 0) ple(io, s);
     gr_read(L.attn_gr, ws.X, io.T, s);
-    if (ctx_.dflash && ctx_.dflash->loaded()) {
+    if (capture_dflash && ctx_.dflash && ctx_.dflash->loaded()) {
         const int32_t tap_slot = ctx_.dflash->tap_slot_for_layer(l);
         if (tap_slot >= 0) {
             const int32_t row_off = std::max<int32_t>(0, io.T - ws.dflash_max_ctx_rows);
@@ -340,9 +344,9 @@ void Forward::layer(int32_t l, const StepIo& io, cudaStream_t s) {
         gr_read_hook_(l, 0, io.T);
     }
     if (L.qsa) {
-        qsa(L.attn, dims::qsa_index(l), l, ws.X, io, s);
+        qsa(L.attn, ctx_.state->qsa_cache_index(l, loop_pass), l, ws.X, io, s);
     } else {
-        gdn(l, io, s);
+        gdn(l, io, loop_pass, s);
     }
     gr_read(L.mlp_gr, ws.X, io.T, s);
     if (gr_read_hook_ && io.pass == Pass::Prefill) {
@@ -350,6 +354,67 @@ void Forward::layer(int32_t l, const StepIo& io, cudaStream_t s) {
         gr_read_hook_(l, 1, io.T);
     }
     moe(L.moe, l, ws.X, io, s);
+}
+
+void Forward::run_all_layers(const StepIo& io, int32_t num_passes, cudaStream_t s,
+                             const std::function<void(int32_t)>& after_layer) {
+    if (num_passes <= 1 || !ctx_.loop || !ctx_.loop->loaded()) {
+        for (int32_t l = 0; l < dims::kLayers; ++l) {
+            layer(l, io, s, 0, true);
+            if (after_layer) after_layer(l);
+        }
+        return;
+    }
+    Workspace& ws             = *ctx_.ws;
+    const LoopWeights& lw     = *ctx_.loop;
+    const std::size_t x_bytes = std::size_t(io.T) * dims::kStreamHidden * sizeof(float);
+    const k::LoopScratch sc{ws.loop_cat, ws.loop_mid, ws.loop_delta, ws.loop_stats,
+                            ws.linear_ws, ws.linear_ws_bytes, ctx_.cublas};
+
+    // 1. Prelude: L0..L11
+    for (int32_t l = 0; l < k::kLoopCoreStart; ++l) {
+        layer(l, io, s, 0, true);
+        if (after_layer) after_layer(l);
+    }
+    check(cudaMemcpyAsync(ws.loop_anchor, ws.X, x_bytes, cudaMemcpyDeviceToDevice, s),
+          "loop save anchor");
+
+    // 2. Core pass 0: L12..L27 (DFlash2 taps captured on final pass only)
+    for (int32_t l = k::kLoopCoreStart; l < k::kLoopCoreEnd; ++l) {
+        layer(l, io, s, 0, /*capture_dflash=*/false);
+    }
+    check(cudaMemcpyAsync(ws.loop_s0, ws.X, x_bytes, cudaMemcpyDeviceToDevice, s), "loop save s0");
+
+    // 3. Extra core passes: p = 1 .. num_passes - 1
+    const float* sprev = ws.loop_s0;
+    for (int32_t p = 1; p < num_passes; ++p) {
+        k::loop_workspace_entry(ws.loop_anchor, sprev, ws.X, io.T, lw.entry_params(num_passes, p),
+                                sc, s);
+        const bool is_final = (p == num_passes - 1);
+        for (int32_t l = k::kLoopCoreStart; l < k::kLoopCoreEnd; ++l) {
+            const int32_t mslot = k::loop_mixer_slot(l);
+            if (mslot >= 0) {
+                k::loop_cross_pass_mixer(ws.X, sprev, io.T, lw.mixer_params(num_passes, p, mslot),
+                                         sc, s);
+            }
+            layer(l, io, s, p, /*capture_dflash=*/is_final);
+            if (is_final && after_layer) after_layer(l);
+        }
+        if (!is_final) {
+            check(cudaMemcpyAsync(ws.loop_sprev, ws.X, x_bytes, cudaMemcpyDeviceToDevice, s),
+                  "loop save sprev");
+            sprev = ws.loop_sprev;
+        }
+    }
+
+    // 4. Optional LoopCD-Hidden (reads device omega; no-op when 0.0f)
+    k::loop_cd_hidden(ws.X, ws.loop_s0, ws.loop_cd_omega_dev, io.T, s);
+
+    // 5. Coda: L28..L39
+    for (int32_t l = k::kLoopCoreEnd; l < dims::kLayers; ++l) {
+        layer(l, io, s, 0, true);
+        if (after_layer) after_layer(l);
+    }
 }
 
 void Forward::mtp_layer_kv_prep(const float* x_src, const StepIo& io, cudaStream_t s) {

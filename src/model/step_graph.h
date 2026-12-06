@@ -42,6 +42,7 @@ class StepRunner {
 
   // Sampling parameters for the request; resets the generated-token counts (penalties).
   void set_sampling(const kernels::SamplingConfig& config);
+  void set_loop_passes(int32_t passes);
 
   // After a prefill: logits of the last prefilled row, sample the first generated token, and
   // (MTP) bridge + draft. `length` = committed tokens (= prompt length).
@@ -77,6 +78,7 @@ class StepRunner {
   bool dflash_;
   bool logit_diagnostics_;
   bool raw_greedy_ = true;
+  int32_t active_loop_passes_ = 1;
   int32_t bg_fold_ctas_ = 128;
   DeviceBuffer dev_;
   MappedHostBuffer host_;  // StepInDev, then StepOutDev
@@ -93,9 +95,11 @@ class StepRunner {
   StepOutDev* out_mapped_ = nullptr;
   std::array<int32_t, kStepMaxTokens> last_mtp_{};  // drafts of the previous result (dists_->next)
   int32_t last_mtp_count_ = 0;
-  // Separate graph banks for [0]=sampled/penalized and [1]=raw-greedy so switching modes never
-  // forces graph invalidation or re-capture.
-  std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>, 2> graphs_{};
+  // Separate graph banks for [loop_passes-1][0=sampled,1=raw-greedy][T=0..8] so switching loop
+  // passes or sampling modes never forces graph invalidation or re-capture.
+  std::array<std::array<std::array<std::unique_ptr<DecodeGraphExecutable>, kStepMaxTokens + 1>, 2>,
+             kernels::kLoopMaxPasses>
+      graphs_{};
 };
 
 }  // namespace qwengine::model

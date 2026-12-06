@@ -12,6 +12,7 @@
 #include "model/config.h"
 #include "model/dflash_weights.h"
 #include "model/forward.h"
+#include "model/loop_weights.h"
 #include "model/state.h"
 #include "model/weights.h"
 #include "model/workspace.h"
@@ -40,6 +41,9 @@ struct RuntimeOptions {
     bool mtp                         = true;
     std::filesystem::path dflash_dir;
     bool dflash_use_draft_head       = true;
+    std::filesystem::path loop_dir;
+    int32_t loop_passes              = 0;     // 0 = auto (max available if loop_dir set, else 1)
+    float loop_cd_omega              = 0.0f;
     int32_t logit_rows               = 16;
     int read_threads                 = 8;
 };
@@ -68,6 +72,11 @@ public:
     [[nodiscard]] ModelWeights& mutable_weights() noexcept { return weights_; }
     [[nodiscard]] const DFlashWeights& dflash_weights() const noexcept { return dflash_weights_; }
     [[nodiscard]] bool has_dflash() const noexcept { return dflash_weights_.loaded(); }
+    [[nodiscard]] const LoopWeights& loop_weights() const noexcept { return loop_weights_; }
+    [[nodiscard]] bool has_loop() const noexcept { return loop_weights_.loaded(); }
+    [[nodiscard]] int32_t active_loop_passes() const noexcept { return active_loop_passes_; }
+    [[nodiscard]] float active_loop_cd_omega() const noexcept { return active_loop_cd_omega_; }
+    void set_loop_mode(int32_t passes, float cd_omega);
     [[nodiscard]] ModelState& state() noexcept { return *state_; }
     [[nodiscard]] const ModelState& state() const noexcept { return *state_; }
     [[nodiscard]] Workspace& ws() noexcept { return workspace_->get(); }
@@ -128,6 +137,9 @@ private:
     cudaStream_t aux_stream_ = nullptr;  // short parallel branches inside a layer
     ModelWeights weights_;
     DFlashWeights dflash_weights_;
+    LoopWeights loop_weights_;
+    int32_t active_loop_passes_ = 1;
+    float active_loop_cd_omega_ = 0.0f;
     std::unique_ptr<io::PleStore> ple_store_;
     DeviceBuffer ple_vram_;
     kernels::PleDeviceTable ple_device_table_{};

@@ -21,6 +21,7 @@ struct WorkspaceOptions {
   int32_t max_blocks = 32768;  // indexer blocks (KV capacity / 4)
   bool dense_bf16 = false;     // size the BF16 linear workspaces too
   bool has_dflash = false;     // allocate DFlash2 tap + block scratch
+  bool has_loop = false;       // allocate Looped-Qwen4 v4 residual & projection scratch
 };
 
 struct Workspace {
@@ -106,6 +107,16 @@ struct Workspace {
   int32_t* dflash_supp_ids = nullptr;         // [512] out-of-draft-vocab recently-used token ids
   int32_t* dflash_supp_count = nullptr;       // [1] active supplement count (<= 512)
   float* dflash_supp_logits = nullptr;        // [7][512] supplement logits
+
+  // Looped-Qwen4 v4 (only populated when options.has_loop is true; cat/mid/delta alias mixer scratch).
+  float* loop_anchor = nullptr;        // [T][8192]
+  float* loop_s0 = nullptr;            // [T][8192]
+  float* loop_sprev = nullptr;         // [T][8192]
+  float* loop_stats = nullptr;         // [T][8]
+  float* loop_cd_omega_dev = nullptr;  // [4] device scalar (omega at [0])
+  void* loop_cat = nullptr;            // aliased in mixer scratch
+  void* loop_mid = nullptr;            // aliased in mixer scratch
+  float* loop_delta = nullptr;         // aliased in mixer scratch
 
   // Kernel scratch.
   void* linear_ws = nullptr;   std::size_t linear_ws_bytes = 0;
