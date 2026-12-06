@@ -166,6 +166,7 @@ constexpr int kFusedUnitsPerToken = qsa::kHeads + 2 * qsa::kKvHeads;  // 20
 constexpr int kFusedHeadPairs     = qsa::kHeadDim / 2;                // 128
 constexpr int kFusedRotaryPairs   = 16;
 
+template <bool HasMropePos>
 __global__ __launch_bounds__(32, 8) void qsa_qk_norm_rope_kv_append_k8v8_kernel(
     const __nv_bfloat16* __restrict__ qkv, const float* __restrict__ q_weight,
     const float* __restrict__ k_weight, const std::int32_t* __restrict__ positions,
@@ -203,7 +204,7 @@ __global__ __launch_bounds__(32, 8) void qsa_qk_norm_rope_kv_append_k8v8_kernel(
     const int frequency = 2 * (lane & (kFusedRotaryPairs - 1));
     float s0, c0, s1, c1;
     std::int32_t pos0, pos1;
-    if (mrope_pos != nullptr) {
+    if constexpr (HasMropePos) {
         pos0 = pdl_load_settled(&mrope_pos[static_cast<std::int64_t>(token) * 3 + (frequency % 3)]);
         pos1 = pdl_load_settled(&mrope_pos[static_cast<std::int64_t>(token) * 3 + ((frequency + 1) % 3)]);
     } else {
@@ -347,14 +348,25 @@ void qsa_qk_norm_rope_kv_append(const QsaKvCache& cache, const __nv_bfloat16* qk
                                 const int32_t* mrope_delta) {
     if (tokens <= 0) return;
     if (cache.format == QsaKvFormat::K8V8) {
-        CUDA_CHECK(pdl_launch(qsa_qk_norm_rope_kv_append_k8v8_kernel,
-                              dim3(static_cast<unsigned>(tokens * kFusedUnitsPerToken)), dim3(32),
-                              0, stream, qkv, q_norm, k_norm, positions, mrope_pos, mrope_delta,
-                              reinterpret_cast<__nv_bfloat162*>(q_out),
-                              static_cast<std::uint8_t*>(cache.k),
-                              static_cast<std::uint8_t*>(cache.v),
-                              static_cast<__half*>(cache.k_scale),
-                              static_cast<__half*>(cache.v_scale)));
+        if (mrope_pos != nullptr) {
+            CUDA_CHECK(pdl_launch(qsa_qk_norm_rope_kv_append_k8v8_kernel<true>,
+                                  dim3(static_cast<unsigned>(tokens * kFusedUnitsPerToken)), dim3(32),
+                                  0, stream, qkv, q_norm, k_norm, positions, mrope_pos, mrope_delta,
+                                  reinterpret_cast<__nv_bfloat162*>(q_out),
+                                  static_cast<std::uint8_t*>(cache.k),
+                                  static_cast<std::uint8_t*>(cache.v),
+                                  static_cast<__half*>(cache.k_scale),
+                                  static_cast<__half*>(cache.v_scale)));
+        } else {
+            CUDA_CHECK(pdl_launch(qsa_qk_norm_rope_kv_append_k8v8_kernel<false>,
+                                  dim3(static_cast<unsigned>(tokens * kFusedUnitsPerToken)), dim3(32),
+                                  0, stream, qkv, q_norm, k_norm, positions, mrope_pos, mrope_delta,
+                                  reinterpret_cast<__nv_bfloat162*>(q_out),
+                                  static_cast<std::uint8_t*>(cache.k),
+                                  static_cast<std::uint8_t*>(cache.v),
+                                  static_cast<__half*>(cache.k_scale),
+                                  static_cast<__half*>(cache.v_scale)));
+        }
         return;
     }
     qsa_qk_norm_rope(qkv, q_norm, k_norm, positions, tokens, q_out, k_scratch, stream, mrope_pos,

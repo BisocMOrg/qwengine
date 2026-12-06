@@ -28,6 +28,7 @@ constexpr int kIdxRotaryPairs      = 16;                // lanes 0..15: dims 0..
 
 // RMSNorm (eps 1e-6, FP32 multiplier) of one 128-wide row held as pairs (lane, lane + 32), BF16
 // rounding, then NeoX 3D interleaved M-RoPE of dims [0, 64), BF16 rounding.
+template <bool Is3D>
 __device__ __forceinline__ void idx_norm_rope_row(float2 (&x)[2], const float2* weight,
                                                   std::int32_t pos_t, std::int32_t pos_h,
                                                   std::int32_t pos_w, int lane,
@@ -43,10 +44,15 @@ __device__ __forceinline__ void idx_norm_rope_row(float2 (&x)[2], const float2* 
         out[s]         = __floats2bfloat162_rn(x[s].x * inv * w.x, x[s].y * inv * w.y);
     }
     const int frequency = 2 * (lane & (kIdxRotaryPairs - 1));
-    const std::int32_t coords[3] = {pos_t, pos_h, pos_w};
     float s0, c0, s1, c1;
-    qsa_rope_sincos(coords[frequency % 3], frequency, &s0, &c0);
-    qsa_rope_sincos(coords[(frequency + 1) % 3], frequency + 1, &s1, &c1);
+    if constexpr (Is3D) {
+        const std::int32_t coords[3] = {pos_t, pos_h, pos_w};
+        qsa_rope_sincos(coords[frequency % 3], frequency, &s0, &c0);
+        qsa_rope_sincos(coords[(frequency + 1) % 3], frequency + 1, &s1, &c1);
+    } else {
+        qsa_rope_sincos(pos_t, frequency, &s0, &c0);
+        qsa_rope_sincos(pos_t, frequency + 1, &s1, &c1);
+    }
     const float2 own     = __bfloat1622float2(out[0]);
     const float2 partner = make_float2(__shfl_xor_sync(kFullWarpMask, own.x, kIdxRotaryPairs),
                                        __shfl_xor_sync(kFullWarpMask, own.y, kIdxRotaryPairs));
@@ -60,6 +66,7 @@ __device__ __forceinline__ void idx_norm_rope_row(float2 (&x)[2], const float2* 
 
 // Row `row` of the prepare work list: rows [0, 4T) are query rows (token-major, head-minor), rows
 // [4T, 4T + blocks) are the batch's completed blocks starting at block p0 / 4.
+template <bool HasMropePos>
 __device__ __forceinline__ void prepare_row(int row, const __nv_bfloat16* __restrict__ idx,
                                             std::int32_t p0, std::int32_t tokens,
                                             const float2* __restrict__ q_norm,
@@ -77,16 +84,16 @@ __device__ __forceinline__ void prepare_row(int row, const __nv_bfloat16* __rest
         const auto* src = reinterpret_cast<const __nv_bfloat162*>(
             idx + static_cast<std::int64_t>(token) * qsa::kIdxLd + head * qsa::kIdxDim);
         float2 x[2] = {__bfloat1622float2(src[lane]), __bfloat1622float2(src[lane + 32])};
-        std::int32_t pt, ph, pw;
-        if (mrope_pos != nullptr) {
-            pt = mrope_pos[static_cast<std::int64_t>(token) * 3 + 0];
-            ph = mrope_pos[static_cast<std::int64_t>(token) * 3 + 1];
-            pw = mrope_pos[static_cast<std::int64_t>(token) * 3 + 2];
-        } else {
-            pt = ph = pw = p0 + token + delta;
-        }
         __nv_bfloat162 out[2];
-        idx_norm_rope_row(x, q_norm, pt, ph, pw, lane, out);
+        if constexpr (HasMropePos) {
+            const std::int32_t pt = mrope_pos[static_cast<std::int64_t>(token) * 3 + 0];
+            const std::int32_t ph = mrope_pos[static_cast<std::int64_t>(token) * 3 + 1];
+            const std::int32_t pw = mrope_pos[static_cast<std::int64_t>(token) * 3 + 2];
+            idx_norm_rope_row<true>(x, q_norm, pt, ph, pw, lane, out);
+        } else {
+            const std::int32_t p = p0 + token + delta;
+            idx_norm_rope_row<false>(x, q_norm, p, p, p, lane, out);
+        }
         auto* dst = reinterpret_cast<__nv_bfloat162*>(q_idx + static_cast<std::int64_t>(row) *
                                                                   qsa::kIdxDim);
         dst[lane]      = out[0];
@@ -119,26 +126,33 @@ __device__ __forceinline__ void prepare_row(int row, const __nv_bfloat16* __rest
         x[s] = __bfloat1622float2(__floats2bfloat162_rn(sum[s].x * 0.25f, sum[s].y * 0.25f));
     }
     const int group_start = block * qsa::kBlock;
-    std::int32_t pt, ph, pw;
-    if (group_start >= p0) {
-        const int local_t = group_start - p0;
-        if (mrope_pos != nullptr) {
+    __nv_bfloat162 out[2];
+    if constexpr (HasMropePos) {
+        std::int32_t pt, ph, pw;
+        if (group_start >= p0) {
+            const int local_t = group_start - p0;
             pt = mrope_pos[static_cast<std::int64_t>(local_t) * 3 + 0];
             ph = mrope_pos[static_cast<std::int64_t>(local_t) * 3 + 1];
             pw = mrope_pos[static_cast<std::int64_t>(local_t) * 3 + 2];
+        } else if (ring_mrope != nullptr) {
+            const int slot = group_start % qsa::kRing;
+            pt = ring_mrope[slot * 3 + 0];
+            ph = ring_mrope[slot * 3 + 1];
+            pw = ring_mrope[slot * 3 + 2];
         } else {
             pt = ph = pw = group_start + delta;
         }
-    } else if (ring_mrope != nullptr) {
-        const int slot = group_start % qsa::kRing;
-        pt = ring_mrope[slot * 3 + 0];
-        ph = ring_mrope[slot * 3 + 1];
-        pw = ring_mrope[slot * 3 + 2];
+        idx_norm_rope_row<true>(x, k_norm, pt, ph, pw, lane, out);
     } else {
-        pt = ph = pw = group_start + delta;
+        if (group_start < p0 && delta != 0 && ring_mrope != nullptr) {
+            const int slot = group_start % qsa::kRing;
+            idx_norm_rope_row<true>(x, k_norm, ring_mrope[slot * 3 + 0],
+                                    ring_mrope[slot * 3 + 1], ring_mrope[slot * 3 + 2], lane, out);
+        } else {
+            const std::int32_t p = group_start + delta;
+            idx_norm_rope_row<false>(x, k_norm, p, p, p, lane, out);
+        }
     }
-    __nv_bfloat162 out[2];
-    idx_norm_rope_row(x, k_norm, pt, ph, pw, lane, out);
     auto* dst = reinterpret_cast<__nv_bfloat162*>(block_keys +
                                                   static_cast<std::int64_t>(block) * qsa::kIdxDim);
     dst[lane]      = out[0];
@@ -162,7 +176,7 @@ __device__ __forceinline__ void ring_update(const __nv_bfloat16* __restrict__ id
                                           qsa::kIdxHeads * qsa::kIdxDim + chunk * 8);
         store_vec(ring + ((p0 + token) % qsa::kRing) * qsa::kIdxDim + chunk * 8, value);
     }
-    if (ring_mrope != nullptr && thread < count) {
+    if (ring_mrope != nullptr && (mrope_pos != nullptr || delta != 0) && thread < count) {
         const int token = first + thread;
         const int slot = (p0 + token) % qsa::kRing;
         if (mrope_pos != nullptr) {
@@ -182,7 +196,7 @@ __device__ __forceinline__ void ring_update(const __nv_bfloat16* __restrict__ id
 // the writes) updates the ring. Otherwise every CTA processes kPrepareWarps rows and the ring is
 // updated by indexer_ring_update_kernel afterwards. Programmatic dependents (pdl.cuh): they wait
 // before touching anything, and read idx through coherent loads.
-template <bool SingleCta>
+template <bool SingleCta, bool HasMropePos>
 __global__ __launch_bounds__(kPrepareWarps * 32) void indexer_prepare_kernel(
     const __nv_bfloat16* __restrict__ idx, const std::int32_t* __restrict__ positions,
     std::int32_t tokens, const float2* __restrict__ q_norm, const float2* __restrict__ k_norm,
@@ -199,17 +213,17 @@ __global__ __launch_bounds__(kPrepareWarps * 32) void indexer_prepare_kernel(
     const int rows        = tokens * qsa::kIdxHeads + (p0 + tokens) / qsa::kBlock - p0 / qsa::kBlock;
     if constexpr (SingleCta) {
         for (int row = warp; row < rows; row += kPrepareWarps) {
-            prepare_row(row, idx, p0, tokens, q_norm, k_norm, ring, ring_mrope, mrope_pos, delta,
-                        block_keys, q_idx, lane);
+            prepare_row<HasMropePos>(row, idx, p0, tokens, q_norm, k_norm, ring, ring_mrope,
+                                     mrope_pos, delta, block_keys, q_idx, lane);
         }
         __syncthreads();
-        ring_update(idx, p0, tokens, ring, ring_mrope, mrope_pos, delta,
+        ring_update(idx, p0, tokens, ring, ring_mrope, HasMropePos ? mrope_pos : nullptr, delta,
                     static_cast<int>(threadIdx.x), kPrepareWarps * 32);
     } else {
         const int row = static_cast<int>(blockIdx.x) * kPrepareWarps + warp;
         if (row < rows) {
-            prepare_row(row, idx, p0, tokens, q_norm, k_norm, ring, ring_mrope, mrope_pos, delta,
-                        block_keys, q_idx, lane);
+            prepare_row<HasMropePos>(row, idx, p0, tokens, q_norm, k_norm, ring, ring_mrope,
+                                     mrope_pos, delta, block_keys, q_idx, lane);
         }
     }
 }
@@ -690,17 +704,29 @@ void indexer_prepare(const __nv_bfloat16* idx, const int32_t* positions, int32_t
     const auto* qn = reinterpret_cast<const float2*>(q_norm);
     const auto* kn = reinterpret_cast<const float2*>(k_norm);
     if (tokens <= kSingleCtaMaxTokens) {
-        CUDA_CHECK(pdl_launch(indexer_prepare_kernel<true>, dim3(1), dim3(kPrepareWarps * 32), 0,
-                              stream, idx, positions, tokens, qn, kn, ring, ring_mrope, mrope_pos,
-                              mrope_delta, block_keys, q_idx));
+        if (mrope_pos != nullptr) {
+            CUDA_CHECK(pdl_launch(indexer_prepare_kernel<true, true>, dim3(1), dim3(kPrepareWarps * 32), 0,
+                                  stream, idx, positions, tokens, qn, kn, ring, ring_mrope, mrope_pos,
+                                  mrope_delta, block_keys, q_idx));
+        } else {
+            CUDA_CHECK(pdl_launch(indexer_prepare_kernel<true, false>, dim3(1), dim3(kPrepareWarps * 32), 0,
+                                  stream, idx, positions, tokens, qn, kn, ring, ring_mrope, mrope_pos,
+                                  mrope_delta, block_keys, q_idx));
+        }
         CUDA_CHECK(cudaGetLastError());
         return;
     }
     const int max_rows = tokens * qsa::kIdxHeads + tokens / qsa::kBlock + 1;
     const int grid     = (max_rows + kPrepareWarps - 1) / kPrepareWarps;
-    CUDA_CHECK(pdl_launch(indexer_prepare_kernel<false>, dim3(static_cast<unsigned>(grid)),
-                          dim3(kPrepareWarps * 32), 0, stream, idx, positions, tokens, qn, kn, ring,
-                          ring_mrope, mrope_pos, mrope_delta, block_keys, q_idx));
+    if (mrope_pos != nullptr) {
+        CUDA_CHECK(pdl_launch(indexer_prepare_kernel<false, true>, dim3(static_cast<unsigned>(grid)),
+                              dim3(kPrepareWarps * 32), 0, stream, idx, positions, tokens, qn, kn, ring,
+                              ring_mrope, mrope_pos, mrope_delta, block_keys, q_idx));
+    } else {
+        CUDA_CHECK(pdl_launch(indexer_prepare_kernel<false, false>, dim3(static_cast<unsigned>(grid)),
+                              dim3(kPrepareWarps * 32), 0, stream, idx, positions, tokens, qn, kn, ring,
+                              ring_mrope, mrope_pos, mrope_delta, block_keys, q_idx));
+    }
     CUDA_CHECK(pdl_launch(indexer_ring_update_kernel, dim3(1), dim3(256), 0, stream, idx, positions,
                           tokens, ring, ring_mrope, mrope_pos, mrope_delta));
     CUDA_CHECK(cudaGetLastError());

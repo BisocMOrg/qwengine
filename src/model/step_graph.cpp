@@ -64,7 +64,7 @@ StepRunner::StepRunner(ModelRuntime& rt, bool use_graphs, bool mtp, bool logit_d
         if (cudaGetDevice(&dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
             sms > 10) {
-            bg_fold_ctas_ = std::max(128, sms - 10);
+            bg_fold_ctas_ = dflash_ ? 64 : std::max(128, sms - 10);
         }
         if (const char* env = std::getenv("QWENGINE_BG_FOLD_CTAS")) {
             const int v = std::atoi(env);
