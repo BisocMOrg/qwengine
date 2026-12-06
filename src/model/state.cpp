@@ -37,7 +37,7 @@ struct Layout {
   int32_t num_qsa = kQsaCaches;
   std::vector<std::size_t> kv;
   std::vector<std::size_t> indexer;
-  std::size_t ple = 0, dflash_ring = 0, dflash_ring_bytes = 0, total = 0;
+  std::size_t ple = 0, ring_mrope = 0, dflash_ring = 0, dflash_ring_bytes = 0, total = 0;
   std::size_t gdn_pool_bytes = 0, kv_bytes = 0, indexer_bytes = 0;
 };
 
@@ -65,6 +65,7 @@ Layout layout(const StateOptions& o) {
     l.indexer[std::size_t(i)] = off; off = align_up(off + l.indexer_bytes);
   }
   l.ple = off; off = align_up(off + std::size_t(dims::kPleConvState) * dims::kStreamHidden * 2);
+  l.ring_mrope = off; off = align_up(off + std::size_t(l.num_qsa) * 256);
   if (o.has_dflash) {
     const std::size_t layer_kv_bytes =
         std::size_t(kernels::kDflashRingCapacity) * kernels::kDflashKvDim * sizeof(__nv_bfloat16);
@@ -124,6 +125,7 @@ ModelState::ModelState(const StateOptions& options, void* memory)
     auto* ix = base + l.indexer[std::size_t(i)];
     q.ring = reinterpret_cast<__nv_bfloat16*>(ix);
     q.block_keys = reinterpret_cast<__nv_bfloat16*>(ix + align_up(16 * 128 * 2));
+    q.ring_mrope = reinterpret_cast<int32_t*>(base + l.ring_mrope + std::size_t(i) * 256);
     if (align_up(16 * 128 * 2) + std::size_t(capacity_ / 4) * 128 * 2 > l.indexer_bytes)
       throw std::logic_error("indexer state layout does not fit indexer_state_bytes");
   }
@@ -192,6 +194,7 @@ std::vector<ModelState::Region> ModelState::snapshot_regions() const {
   r.push_back({ple_state_, std::size_t(dims::kPleConvState) * dims::kStreamHidden * 2});
   for (int i = 0; i < num_qsa_caches_; ++i) {
     r.push_back({qsa_[std::size_t(i)].ring, 16 * 128 * 2});
+    r.push_back({qsa_[std::size_t(i)].ring_mrope, 16 * 3 * sizeof(int32_t)});
   }
   if (options_.has_dflash && dflash_ring_bytes_ > 0) {
     r.push_back({dflash_ring_base_, dflash_ring_bytes_});

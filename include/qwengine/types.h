@@ -81,6 +81,8 @@ struct EngineOptions {
     std::filesystem::path loop_dir;
     std::int32_t loop_passes = 0;      // 0 = auto (max loaded if loop_dir set, else 1)
     float loop_cd_omega      = 0.0f;   // LoopCD-Hidden extrapolation weight [-1, 1]
+    bool vision              = true;   // load Qwen4 Vision ViT when present in model_dir
+    std::uint32_t vision_max_pixels = 8388608;
     // Empty selects <model_dir>/tokenizer-compat/chat_template.jinja (or <model_dir>/chat_template.jinja).
     std::filesystem::path chat_template_path;
     int device                         = 0;
@@ -264,9 +266,20 @@ enum class ChatRole : std::uint8_t {
     Tool,
 };
 
+struct ChatContentPart {
+    enum class Type : std::uint8_t {
+        Text,
+        ImageUrl,
+    };
+    Type type = Type::Text;
+    std::string text;
+    std::string image_url;
+};
+
 struct ChatMessage {
     ChatRole role = ChatRole::User;
     std::string content;
+    std::vector<ChatContentPart> parts;  // optional ordered multimodal parts (overrides content when non-empty)
     std::string reasoning_content;
     std::vector<ToolCall> tool_calls;
     std::string tool_call_id;

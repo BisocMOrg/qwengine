@@ -239,7 +239,9 @@ Engine::Impl::Impl(EngineOptions engine_options)
           try {
               return text::Frontend::load(
                   resolve_tokenizer_dir(options.model_dir),
-                  text::FrontendOptions{options.chat_template_path, options.max_context});
+                  text::FrontendOptions{options.chat_template_path, options.max_context,
+                                        options.vision,
+                                        static_cast<std::int32_t>(options.vision_max_pixels)});
           } catch (const std::exception& error) {
               throw StartupError(std::string("cannot load the model tokenizer: ") + error.what());
           }
@@ -307,6 +309,8 @@ void Engine::Impl::start_runtime() {
     ro.loop_dir              = options.loop_dir;
     ro.loop_passes           = options.loop_passes;
     ro.loop_cd_omega         = options.loop_cd_omega;
+    ro.vision                = options.vision;
+    ro.vision_max_pixels     = static_cast<std::int32_t>(options.vision_max_pixels);
     ro.max_context           = static_cast<std::int32_t>(options.max_context);
     ro.prefill_chunk         = static_cast<std::int32_t>(options.prefill_chunk);
     switch (options.kv_cache) {
@@ -598,21 +602,36 @@ void Engine::Impl::process(RequestState& rq) {
     text::OutputDecision decision;
     try {
         // Prefill.
+        const bool is_multimodal = !rq.prompt.images.empty();
+        if (is_multimodal) {
+            seq_.clear();
+            sessions_->clear();
+        }
         const auto t_prefill = Clock::now();
         model::PrefillHooks hooks;
         hooks.after_chunk = [&](std::int32_t position) {
-            if (position < n && position % engine::kSnapshotInterval == 0) {
+            if (!is_multimodal && position < n && position % engine::kSnapshotInterval == 0) {
                 sessions_->take(*rt_);
             }
             push_progress(position);
             if (rq.cancelled.load() && position < n) throw PrefillCancelled{position};
         };
         try {
-            rt_->prefill(std::span<const std::int32_t>(prompt).subspan(std::size_t(reused)),
-                         &hooks);
+            if (is_multimodal) {
+                rt_->prefill_multimodal(std::span<const std::int32_t>(prompt), rq.prompt.images,
+                                        &hooks);
+            } else {
+                rt_->prefill(std::span<const std::int32_t>(prompt).subspan(std::size_t(reused)),
+                             &hooks);
+            }
         } catch (const PrefillCancelled& cancelled) {
-            seq_.resize(std::size_t(cancelled.position) + 1);
-            sessions_->drop_above(cancelled.position);
+            if (!is_multimodal) {
+                seq_.resize(std::size_t(cancelled.position) + 1);
+                sessions_->drop_above(cancelled.position);
+            } else {
+                seq_.clear();
+                sessions_->clear();
+            }
             local_.computed_prefill_tokens += std::uint64_t(cancelled.position - reused);
             result.finish_reason           = FinishReason::Cancelled;
             result.timings.prefill_seconds = seconds_between(t_prefill, Clock::now());
@@ -622,7 +641,9 @@ void Engine::Impl::process(RequestState& rq) {
             return;
         }
         local_.computed_prefill_tokens += std::uint64_t(n - reused);
-        sessions_->take(*rt_);  // prompt end
+        if (!is_multimodal) {
+            sessions_->take(*rt_);  // prompt end
+        }
 
         model::StepResult step         = runner_->first_token(n);
         t_first                        = Clock::now();

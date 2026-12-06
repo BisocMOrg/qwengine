@@ -169,10 +169,11 @@ void StepRunner::enqueue_mtp(int32_t T, const float* x_src, cudaStream_t s, bool
     const MtpWeights& m = rt_.weights().mtp();
     if (!transition_done) step_mtp_transition(in_dev_, out_dev_, T, scratch_, s);
     StepIo bio;
-    bio.T         = T;
-    bio.tokens    = scratch_->alignment_ids;
-    bio.positions = in_dev_->positions;
-    bio.pass      = T == 1 ? Pass::Decode : Pass::Verify;
+    bio.T               = T;
+    bio.tokens          = scratch_->alignment_ids;
+    bio.positions       = in_dev_->positions;
+    bio.pass            = T == 1 ? Pass::Decode : Pass::Verify;
+    bio.mrope_delta_dev = &in_dev_->mrope_delta;
     if (T == 1) {
         fwd.mtp_layer(x_src, bio, s);
         fwd.final_mixer(m.mixer, ws.X_mtp, 1, ws.mix, s);
@@ -190,10 +191,11 @@ void StepRunner::enqueue_mtp(int32_t T, const float* x_src, cudaStream_t s, bool
     }
     for (int32_t i = 0; i + 1 < kMtpDrafts; ++i) {
         StepIo aio;
-        aio.T         = 1;
-        aio.tokens    = &scratch_->ar_token[i];
-        aio.positions = &scratch_->ar_positions[i];
-        aio.pass      = Pass::Decode;
+        aio.T               = 1;
+        aio.tokens          = &scratch_->ar_token[i];
+        aio.positions       = &scratch_->ar_positions[i];
+        aio.pass            = Pass::Decode;
+        aio.mrope_delta_dev = &in_dev_->mrope_delta;
         fwd.mtp_layer(x_ar_, aio, s);
         fwd.final_mixer(m.mixer, ws.X_mtp, 1, ws.mix, s);
         const bool need_hidden = (i + 2 < kMtpDrafts);
@@ -252,6 +254,7 @@ void StepRunner::enqueue_step(int32_t T, cudaStream_t s, bool draft) {
     io.positions       = in_dev_->positions;
     io.pass            = T == 1 ? Pass::Decode : Pass::Verify;
     io.ple_history_dev = in_dev_->ple_history;
+    io.mrope_delta_dev = &in_dev_->mrope_delta;
     fwd.embed(io, s);
     fwd.run_all_layers(io, active_loop_passes_, s);
     fwd.final_mixer(rt_.weights().mixer(), ws.X, T, ws.mix, s);
@@ -346,6 +349,7 @@ StepResult StepRunner::first_token(int32_t length) {
     in_host_->positions[0] = rt_.position() - 1;
     in_host_->length       = length;
     in_host_->seq          = rt_.next_seq();
+    in_host_->mrope_delta  = rt_.mrope_delta();
     step_copy(in_dev_, in_mapped_, sizeof(StepInDev), s);
     const float* x_last = ws.X + std::size_t(rows - 1) * dims::kStreamHidden;
     fwd.final_mixer(rt_.weights().mixer(), x_last, 1, ws.mix, s);
@@ -402,6 +406,7 @@ StepResult StepRunner::step(int32_t anchor, std::span<const int32_t> drafts, boo
                                std::equal(drafts.begin(), drafts.end(), last_mtp_.begin());
     in_host_->ple_history[0] = rt_.ngram_history().prev1;
     in_host_->ple_history[1] = rt_.ngram_history().prev2;
+    in_host_->mrope_delta    = rt_.mrope_delta();
 
     auto& graph_slot = graphs_[std::size_t(active_loop_passes_ - 1)][raw_greedy_ ? 1u : 0u][std::size_t(T)];
     if (graph && !graph_slot) {

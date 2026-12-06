@@ -51,6 +51,13 @@ struct StepIo {
     const int32_t* ple_history_dev = nullptr;
     int32_t ple_prev1              = dims::kEosToken;
     int32_t ple_prev2              = dims::kEosToken;
+    // Optional 3D interleaved M-RoPE (multimodal prefill: [T][3] device; decode/verify: scalar delta dev).
+    const int32_t* mrope_pos       = nullptr;
+    const int32_t* mrope_delta_dev = nullptr;
+    // Optional visual embedding overlay for multimodal prefill chunks.
+    const __nv_bfloat16* vis_embeds = nullptr;
+    const int32_t* vis_indices      = nullptr;
+    int32_t vis_count               = 0;
 };
 
 struct ForwardContext {

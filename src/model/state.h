@@ -37,6 +37,7 @@ struct QsaLayerState {
   kernels::QsaKvCache kv;
   __nv_bfloat16* ring = nullptr;        // [16][128]
   __nv_bfloat16* block_keys = nullptr;  // [capacity / 4][128]
+  int32_t* ring_mrope = nullptr;        // [16][3] 3D M-RoPE coords for ring slots
 };
 
 struct PositionRegion {

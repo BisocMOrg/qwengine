@@ -64,6 +64,10 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
         if (!options_.loop_dir.empty()) {
             loop_weights_ = LoopWeights::load(options_.loop_dir, stream_);
         }
+        vision_config_.max_pixels = options_.vision_max_pixels;
+        if (options_.vision) {
+            vision_weights_.load(sf, vision_config_, stream_, options_.read_threads);
+        }
 
         if (options_.mtp || (has_dflash && options_.dflash_use_draft_head)) {
             const std::filesystem::path vocab_path = options_.model_dir / "draft-vocab.bin";
@@ -231,6 +235,11 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     ctx.dflash           = has_dflash ? &dflash_weights_ : nullptr;
     ctx.loop             = loop_weights_.loaded() ? &loop_weights_ : nullptr;
     forward_             = std::make_unique<Forward>(ctx);
+    if (vision_weights_.loaded()) {
+        vision_encoder_ = std::make_unique<vision::VisionEncoder>(
+            vision_weights_, cublas_.get(), workspace_->get().linear_ws,
+            workspace_->get().linear_ws_bytes);
+    }
 
     const int32_t init_passes =
         options_.loop_passes > 0 ? options_.loop_passes : loop_weights_.max_passes();
@@ -281,8 +290,9 @@ void ModelRuntime::reset_sequence() {
     const int32_t eos =
         config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
     history_   = io::NgramHistory::start(eos);
-    position_  = 0;
-    last_rows_ = 0;
+    position_    = 0;
+    last_rows_   = 0;
+    mrope_delta_ = 0;
     reset_dflash_supplement();
 }
 
@@ -369,8 +379,133 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
     }
 }
 
+void ModelRuntime::prefill_multimodal(std::span<const int32_t> tokens,
+                                      std::span<const vision::PreprocessedImage> images,
+                                      const PrefillHooks* hooks,
+                                      std::optional<int32_t> next_token) {
+    if (images.empty()) {
+        prefill(tokens, hooks, next_token);
+        return;
+    }
+    if (!vision_weights_.loaded() || !vision_encoder_) {
+        throw std::runtime_error("multimodal input received, but Qwen4 vision encoder is not loaded");
+    }
+    if (tokens.empty()) return;
+    if (position_ + int64_t(tokens.size()) > options_.max_context) {
+        throw std::length_error("prompt exceeds the context capacity");
+    }
+
+    // 1. Encode all images into BF16 [total_vis_tokens, 2048] on GPU.
+    const auto t_vis = std::chrono::steady_clock::now();
+    DeviceBuffer vis_buf = vision_encoder_->encode(images, stream_);
+    const double vis_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vis).count();
+
+    // 2. Build exact 3D M-RoPE position_ids [N, 3] and mrope_delta matching Qwen4MoeModel.get_rope_index.
+    const int32_t img_tok = vision_config_.image_token_id;
+    const int32_t merge   = vision_config_.spatial_merge_size;
+    const std::size_t N   = tokens.size();
+    std::vector<int32_t> mrope_host(N * 3, 0);
+    int32_t current_pos = position_ + mrope_delta_;
+    int32_t max_3d_pos  = current_pos - 1;
+    std::size_t img_idx = 0;
+    std::size_t total_vis_tokens = 0;
+
+    for (std::size_t i = 0; i < N;) {
+        if (tokens[i] == img_tok) {
+            if (img_idx >= images.size()) {
+                throw std::invalid_argument("prefill_multimodal: more <|image_pad|> spans than images");
+            }
+            const auto& g = images[img_idx++].grid;
+            const int32_t llm_h = g.h / merge;
+            const int32_t llm_w = g.w / merge;
+            const std::size_t n_vis = static_cast<std::size_t>(llm_h) * llm_w;
+            if (i + n_vis > N) {
+                throw std::invalid_argument("prefill_multimodal: truncated <|image_pad|> span");
+            }
+            for (int32_t r = 0; r < llm_h; ++r) {
+                for (int32_t c = 0; c < llm_w; ++c) {
+                    const std::size_t pos_idx = i + static_cast<std::size_t>(r) * llm_w + c;
+                    if (tokens[pos_idx] != img_tok) {
+                        throw std::invalid_argument("prefill_multimodal: non-contiguous <|image_pad|> span");
+                    }
+                    const int32_t pt = current_pos;
+                    const int32_t ph = current_pos + r;
+                    const int32_t pw = current_pos + c;
+                    mrope_host[pos_idx * 3 + 0] = pt;
+                    mrope_host[pos_idx * 3 + 1] = ph;
+                    mrope_host[pos_idx * 3 + 2] = pw;
+                    max_3d_pos = std::max({max_3d_pos, pt, ph, pw});
+                }
+            }
+            current_pos += std::max(llm_h, llm_w);
+            total_vis_tokens += n_vis;
+            i += n_vis;
+        } else {
+            mrope_host[i * 3 + 0] = current_pos;
+            mrope_host[i * 3 + 1] = current_pos;
+            mrope_host[i * 3 + 2] = current_pos;
+            max_3d_pos = std::max(max_3d_pos, current_pos);
+            ++current_pos;
+            ++i;
+        }
+    }
+    if (img_idx != images.size()) {
+        throw std::invalid_argument("prefill_multimodal: fewer <|image_pad|> spans than images");
+    }
+    mrope_delta_ = (max_3d_pos + 1) - (position_ + static_cast<int32_t>(N));
+    spdlog::info("vision: encoded {} image(s) ({} visual tokens) in {:.1f} ms; mrope_delta={}",
+                 images.size(), total_vis_tokens, vis_ms, mrope_delta_);
+
+    // 3. Prefill chunks with per-chunk 3D M-RoPE and visual embedding overlays.
+    note_dflash_tokens(tokens);
+    const std::size_t max_chunk = static_cast<std::size_t>(options_.prefill_chunk);
+    DeviceBuffer chunk_mrope_dev(max_chunk * 3 * sizeof(int32_t));
+    DeviceBuffer chunk_vis_idx_dev(max_chunk * sizeof(int32_t));
+    std::vector<int32_t> vis_indices_host;
+    vis_indices_host.reserve(max_chunk);
+    const auto* vis_base = static_cast<const __nv_bfloat16*>(vis_buf.p);
+
+    std::size_t done = 0;
+    std::size_t vis_cursor = 0;
+    while (done < N) {
+        int32_t T = static_cast<int32_t>(std::min<std::size_t>(max_chunk, N - done));
+        if (hooks && hooks->after_chunk) T = std::min(T, 4096 - position_ % 4096);
+        const bool last     = done + std::size_t(T) == N;
+        const bool has_next = !last || next_token.has_value();
+        const int32_t next  = last ? next_token.value_or(0) : tokens[done + std::size_t(T)];
+
+        vis_indices_host.clear();
+        for (int32_t t = 0; t < T; ++t) {
+            if (tokens[done + std::size_t(t)] == img_tok) {
+                vis_indices_host.push_back(t);
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(chunk_mrope_dev.p, mrope_host.data() + done * 3,
+                                   static_cast<std::size_t>(T) * 3 * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream_));
+        const int32_t vis_count = static_cast<int32_t>(vis_indices_host.size());
+        if (vis_count > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(chunk_vis_idx_dev.p, vis_indices_host.data(),
+                                       static_cast<std::size_t>(vis_count) * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, stream_));
+        }
+        const __nv_bfloat16* vis_slice =
+            vis_count > 0 ? vis_base + vis_cursor * dims::kHidden : nullptr;
+        prefill_chunk(tokens.data() + done, T, has_next, next, hooks,
+                      static_cast<const int32_t*>(chunk_mrope_dev.p), vis_slice,
+                      vis_count > 0 ? static_cast<const int32_t*>(chunk_vis_idx_dev.p) : nullptr,
+                      vis_count);
+        vis_cursor += static_cast<std::size_t>(vis_count);
+        done += static_cast<std::size_t>(T);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
+
 void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
-                                 const PrefillHooks* hooks) {
+                                 const PrefillHooks* hooks, const int32_t* mrope_pos_dev,
+                                 const __nv_bfloat16* vis_embeds, const int32_t* vis_indices_dev,
+                                 int32_t vis_count) {
     Workspace& w     = ws();
     const int32_t p0 = position_;
 
@@ -401,6 +536,10 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
     io.last_position = p0 + T - 1;
     io.ple_prev1     = history_.prev1;
     io.ple_prev2     = history_.prev2;
+    io.mrope_pos     = mrope_pos_dev;
+    io.vis_embeds    = vis_embeds;
+    io.vis_indices   = vis_indices_dev;
+    io.vis_count     = vis_count;
 
     forward_->embed(io, stream_);
     if (hooks && hooks->after_layer) {

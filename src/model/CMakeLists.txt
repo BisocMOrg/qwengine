@@ -16,4 +16,4 @@ set(QWENGINE_MODEL_SOURCES
 add_library(qwengine_model STATIC ${QWENGINE_MODEL_SOURCES})
 qwengine_cuda_target(qwengine_model)
 qwengine_internal_includes(qwengine_model)
-target_link_libraries(qwengine_model PUBLIC qwengine_core qwengine_io qwengine_kernels spdlog::spdlog)
+target_link_libraries(qwengine_model PUBLIC qwengine_core qwengine_io qwengine_vision qwengine_kernels spdlog::spdlog)

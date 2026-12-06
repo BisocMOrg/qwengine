@@ -181,8 +181,27 @@ qwengine::PromptInput to_prompt_input(const GenerationRequest& request,
             message.tool_calls.push_back(qwengine::ToolCall{call.id, call.name, call.arguments_json});
         }
 
-        // Text parts concatenate in order (OpenAI content arrays carry no separators).
-        for (const ContentPart& part : turn.content) message.content += part.text;
+        bool has_media = false;
+        for (const ContentPart& part : turn.content) {
+            if (!part.image_url.empty()) { has_media = true; break; }
+        }
+        if (has_media) {
+            message.parts.reserve(turn.content.size());
+            for (const ContentPart& part : turn.content) {
+                if (!part.image_url.empty()) {
+                    message.parts.push_back(qwengine::ChatContentPart{
+                        .type = qwengine::ChatContentPart::Type::ImageUrl,
+                        .image_url = part.image_url});
+                } else if (!part.text.empty()) {
+                    message.parts.push_back(qwengine::ChatContentPart{
+                        .type = qwengine::ChatContentPart::Type::Text,
+                        .text = part.text});
+                }
+            }
+        } else {
+            // Text parts concatenate in order (OpenAI content arrays carry no separators).
+            for (const ContentPart& part : turn.content) message.content += part.text;
+        }
         input.messages.push_back(std::move(message));
     }
 

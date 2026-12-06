@@ -45,3 +45,13 @@ target_link_libraries(test_loop_adapter PRIVATE
   qwengine_core
   CUDA::cudart)
 add_test(NAME loop_adapter COMMAND test_loop_adapter)
+
+add_executable(test_vision test_vision.cu)
+qwengine_internal_includes(test_vision)
+target_link_libraries(test_vision PRIVATE
+  qwengine_vision
+  qwengine_kernels_vision
+  qwengine_kernels_linear
+  qwengine_core
+  CUDA::cudart)
+add_test(NAME vision COMMAND test_vision)

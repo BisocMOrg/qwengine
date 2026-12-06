@@ -287,9 +287,40 @@ void parse_content_parts(const Json& content, ChatTurn& turn, std::size_t index)
                 bad_request("refusal content part must contain a string refusal", "messages");
             }
             parsed.text = part.at("refusal").get<std::string>();
-        } else if (type == "image_url" || type == "video_url" || type == "input_audio") {
-            bad_request("content type '" + type +
-                            "' is not supported: qwengine serves Qwen4-35B-A3B text-only",
+        } else if (type == "image_url" || type == "image") {
+            std::string url;
+            if (type == "image_url") {
+                if (!part.contains("image_url")) {
+                    bad_request("image_url content part must contain an image_url field",
+                                "messages");
+                }
+                const Json& iu = part.at("image_url");
+                if (iu.is_string()) {
+                    url = iu.get<std::string>();
+                } else if (iu.is_object() && iu.contains("url") && iu.at("url").is_string()) {
+                    url = iu.at("url").get<std::string>();
+                } else {
+                    bad_request("image_url must be a string or an object with a string url field",
+                                "messages");
+                }
+            } else {
+                if (part.contains("url") && part.at("url").is_string()) {
+                    url = part.at("url").get<std::string>();
+                } else if (part.contains("image") && part.at("image").is_string()) {
+                    url = part.at("image").get<std::string>();
+                } else if (part.contains("image_url") && part.at("image_url").is_string()) {
+                    url = part.at("image_url").get<std::string>();
+                } else {
+                    bad_request("image content part must contain a string url or image field",
+                                "messages");
+                }
+            }
+            if (url.empty()) {
+                bad_request("image_url must be non-empty", "messages");
+            }
+            parsed.image_url = std::move(url);
+        } else if (type == "video_url" || type == "input_audio") {
+            bad_request("content type '" + type + "' is not supported",
                         "messages", "modality_not_supported");
         } else {
             bad_request("content type '" + type + "' is not supported", "messages",

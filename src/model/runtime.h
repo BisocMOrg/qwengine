@@ -14,6 +14,9 @@
 #include "model/forward.h"
 #include "model/loop_weights.h"
 #include "model/state.h"
+#include "vision/vision_config.h"
+#include "vision/vision_encoder.h"
+#include "vision/vision_weights.h"
 #include "model/weights.h"
 #include "model/workspace.h"
 
@@ -44,6 +47,8 @@ struct RuntimeOptions {
     std::filesystem::path loop_dir;
     int32_t loop_passes              = 0;     // 0 = auto (max available if loop_dir set, else 1)
     float loop_cd_omega              = 0.0f;
+    bool vision                      = true;  // load Qwen4 ViT weights when present in model_dir
+    int32_t vision_max_pixels        = 8388608;
     int32_t logit_rows               = 16;
     int read_threads                 = 8;
 };
@@ -74,6 +79,9 @@ public:
     [[nodiscard]] bool has_dflash() const noexcept { return dflash_weights_.loaded(); }
     [[nodiscard]] const LoopWeights& loop_weights() const noexcept { return loop_weights_; }
     [[nodiscard]] bool has_loop() const noexcept { return loop_weights_.loaded(); }
+    [[nodiscard]] bool has_vision() const noexcept { return vision_weights_.loaded(); }
+    [[nodiscard]] const vision::VisionConfig& vision_config() const noexcept { return vision_config_; }
+    [[nodiscard]] int32_t mrope_delta() const noexcept { return mrope_delta_; }
     [[nodiscard]] int32_t active_loop_passes() const noexcept { return active_loop_passes_; }
     [[nodiscard]] float active_loop_cd_omega() const noexcept { return active_loop_cd_omega_; }
     void set_loop_mode(int32_t passes, float cd_omega);
@@ -106,6 +114,13 @@ public:
     // enabled, the MTP layer runs over every prompt position whose next token is known.
     void prefill(std::span<const int32_t> tokens, const PrefillHooks* hooks = nullptr,
                  std::optional<int32_t> next_token = std::nullopt);
+
+    // Multimodal prefill: encodes `images` with Qwen4 Vision ViT, overlays visual embeddings
+    // onto <|image_pad|> positions, and applies exact 3D interleaved M-RoPE + delta tracking.
+    void prefill_multimodal(std::span<const int32_t> tokens,
+                            std::span<const vision::PreprocessedImage> images,
+                            const PrefillHooks* hooks = nullptr,
+                            std::optional<int32_t> next_token = std::nullopt);
     [[nodiscard]] int32_t last_rows() const noexcept { return last_rows_; }
 
     // Next nonzero step sequence number (used by draft RNG).
@@ -128,7 +143,9 @@ public:
 
 private:
     void prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
-                       const PrefillHooks* hooks);
+                       const PrefillHooks* hooks, const int32_t* mrope_pos_dev = nullptr,
+                       const __nv_bfloat16* vis_embeds = nullptr,
+                       const int32_t* vis_indices_dev = nullptr, int32_t vis_count = 0);
 
     RuntimeOptions options_;
     ModelConfig config_;
@@ -138,6 +155,10 @@ private:
     ModelWeights weights_;
     DFlashWeights dflash_weights_;
     LoopWeights loop_weights_;
+    vision::VisionConfig vision_config_;
+    vision::VisionWeights vision_weights_;
+    std::unique_ptr<vision::VisionEncoder> vision_encoder_;
+    int32_t mrope_delta_        = 0;
     int32_t active_loop_passes_ = 1;
     float active_loop_cd_omega_ = 0.0f;
     std::unique_ptr<io::PleStore> ple_store_;

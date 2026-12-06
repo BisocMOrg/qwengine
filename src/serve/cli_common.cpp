@@ -102,6 +102,10 @@ bool parse_engine_flag(std::string_view arg, const RequireValue& value, EngineOp
     } else if (arg == "--loop-cd-omega") {
         options.loop_cd_omega =
             parse_float_in(value("--loop-cd-omega"), "loop-cd-omega", -1.0F, 1.0F);
+    } else if (arg == "--no-vision") {
+        options.vision = false;
+    } else if (arg == "--vision-max-pixels") {
+        options.vision_max_pixels = parse_u32(value("--vision-max-pixels"), "vision-max-pixels");
     } else if (arg == "--ctx") {
         options.max_context = parse_u32(value("--ctx"), "ctx");
     } else if (arg == "--prefill-chunk") {
@@ -173,6 +177,8 @@ std::string engine_flags_usage() {
            "  --loop-dir PATH           Looped-Qwen4 v4 adapter dir or .safetensors (alias --loop-adapter)\n"
            "  --loop-passes N           default loop passes: 1 (raw), 2, or 3 (default: max loaded)\n"
            "  --loop-cd-omega F         default LoopCD-Hidden extrapolation weight [-1,1] (default 0.0)\n"
+           "  --no-vision               disable Qwen4 Vision ViT loading\n"
+           "  --vision-max-pixels N     max pixels per image before resize (default 8388608)\n"
            "  --ctx N                   max context tokens (default 131072)\n"
            "  --prefill-chunk N         prefill chunk tokens, multiple of 8 (default 4096)\n"
            "  --spec auto|mtp|dflash|lookup|none  speculative decoding source (default auto)\n"

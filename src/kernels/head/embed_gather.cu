@@ -64,4 +64,47 @@ void embed_gather(const __nv_bfloat16* table, const std::int32_t* tokens, std::i
     CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+
+__launch_bounds__(kEmbedChunks) __global__
+    void embed_overlay_vision_kernel(const uint4* __restrict__ vis_embeds,
+                                     const std::int32_t* __restrict__ token_indices,
+                                     float* __restrict__ X) {
+    const int i            = static_cast<int>(blockIdx.x);
+    const int chunk        = static_cast<int>(threadIdx.x);
+    const std::int64_t t   = token_indices[i];
+    const uint4 packed     = vis_embeds[static_cast<std::int64_t>(i) * kEmbedChunks + chunk];
+    const __nv_bfloat162* pairs = reinterpret_cast<const __nv_bfloat162*>(&packed);
+    float4 lo, hi;
+    float2 f = __bfloat1622float2(pairs[0]);
+    lo.x     = f.x;
+    lo.y     = f.y;
+    f        = __bfloat1622float2(pairs[1]);
+    lo.z     = f.x;
+    lo.w     = f.y;
+    f        = __bfloat1622float2(pairs[2]);
+    hi.x     = f.x;
+    hi.y     = f.y;
+    f        = __bfloat1622float2(pairs[3]);
+    hi.z     = f.x;
+    hi.w     = f.y;
+#pragma unroll
+    for (int s = 0; s < dims::kStreams; ++s) {
+        float4* dst = reinterpret_cast<float4*>(
+            X + (t * dims::kStreams + s) * dims::kHidden + chunk * 8);
+        dst[0] = lo;
+        dst[1] = hi;
+    }
+}
+
+} // namespace
+
+void embed_overlay_vision(const __nv_bfloat16* vis_embeds, const std::int32_t* token_indices,
+                          std::int32_t count, float* X, cudaStream_t stream) {
+    if (count <= 0) return;
+    embed_overlay_vision_kernel<<<static_cast<unsigned int>(count), kEmbedChunks, 0, stream>>>(
+        reinterpret_cast<const uint4*>(vis_embeds), token_indices, X);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace qwengine::kernels

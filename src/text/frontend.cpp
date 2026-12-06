@@ -7,6 +7,7 @@
 #include "text/tokenizer.h"
 #include "text/tool_call_parser.h"
 #include "text/unicode.h"
+#include "vision/image_preprocess.h"
 
 #include <nlohmann/json.hpp>
 
@@ -182,7 +183,9 @@ public:
                   ? dir / "generation_config.json"
                   : dir.parent_path() / "generation_config.json",
               kMaxResourceBytes)),
-          max_context(options.max_context) {
+          max_context(options.max_context),
+          vision_enabled(options.vision_enabled),
+          vision_max_pixels(options.vision_max_pixels) {
         if (max_context == 0) throw std::invalid_argument("frontend max_context must be nonzero");
         validate_tokenizer_config(
             parse_resource_json(tokenizer_config_json, "tokenizer_config.json"));
@@ -243,7 +246,9 @@ public:
     StopPolicy defaults;
     ModelSamplingDefaults sampling = kQwen4SamplingDefaults;
     std::shared_ptr<const std::vector<TokenId>> thinking_control;
-    std::uint32_t max_context = 0;
+    std::uint32_t max_context     = 0;
+    bool vision_enabled           = true;
+    std::int32_t vision_max_pixels = 8388608;
 };
 
 Frontend Frontend::load(const std::filesystem::path& tokenizer_dir, FrontendOptions options) {
@@ -268,6 +273,61 @@ PreparedText Frontend::prepare(PromptInput input, const PreparationControl& cont
     result.starts_in_reasoning = rendered.starts_in_reasoning;
     result.token_ids = impl_->encode(rendered, static_cast<std::size_t>(impl_->max_context) + 1U);
     check_preparation_control(control, "tokenization");
+
+    // Harvest & preprocess any images in message order and expand <|image_pad|> tokens in token space.
+    std::vector<std::string_view> image_urls;
+    for (const ChatMessage& msg : input.messages) {
+        for (const ChatContentPart& part : msg.parts) {
+            if (part.type == ChatContentPart::Type::ImageUrl) {
+                image_urls.push_back(part.image_url);
+            }
+        }
+    }
+    if (!image_urls.empty()) {
+        if (!impl_->vision_enabled) {
+            throw RequestError(RequestErrorKind::InvalidRequest,
+                               "vision inputs are disabled on this server (--no-vision)");
+        }
+        vision::VisionConfig vcfg;
+        vcfg.max_pixels = impl_->vision_max_pixels;
+        result.images.reserve(image_urls.size());
+        for (std::string_view url : image_urls) {
+            try {
+                result.images.push_back(vision::preprocess_image_url(url, vcfg));
+            } catch (const std::invalid_argument& e) {
+                throw RequestError(RequestErrorKind::InvalidRequest, e.what());
+            }
+            check_preparation_control(control, "image preprocessing");
+        }
+        const TokenId pad_id = vcfg.image_token_id;
+        std::vector<TokenId> expanded;
+        std::size_t extra_tokens = 0;
+        for (const auto& img : result.images) {
+            extra_tokens += static_cast<std::size_t>(img.grid.num_merged_tokens(vcfg.spatial_merge_size));
+        }
+        expanded.reserve(result.token_ids.size() + extra_tokens);
+        std::size_t img_i = 0;
+        for (TokenId tok : result.token_ids) {
+            if (tok == pad_id) {
+                if (img_i >= result.images.size()) {
+                    throw RequestError(RequestErrorKind::InvalidRequest,
+                                       "mismatch between <|image_pad|> markers and provided images");
+                }
+                const int32_t count =
+                    result.images[img_i++].grid.num_merged_tokens(vcfg.spatial_merge_size);
+                expanded.insert(expanded.end(), static_cast<std::size_t>(count), pad_id);
+            } else {
+                expanded.push_back(tok);
+            }
+        }
+        if (img_i != result.images.size()) {
+            throw RequestError(RequestErrorKind::InvalidRequest,
+                               "chat template did not emit <|image_pad|> for every provided image");
+        }
+        result.token_ids          = std::move(expanded);
+        result.allow_prefix_reuse = false;
+    }
+
     if (result.token_ids.size() > impl_->max_context) {
         throw_context_length_exceeded(result.token_ids.size(), impl_->max_context);
     }

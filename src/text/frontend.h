@@ -3,6 +3,7 @@
 #pragma once
 
 #include "text/output_session.h"
+#include "vision/vision_config.h"
 
 #include <qwengine/types.h>
 
@@ -28,12 +29,15 @@ struct FrontendOptions {
     // Empty selects <tokenizer_dir>/chat_template.jinja.
     std::filesystem::path chat_template_path;
     std::uint32_t max_context = 131072;
+    bool vision_enabled       = true;
+    std::int32_t vision_max_pixels = 8388608;
 };
 
 // Fully prepared prompt text (engine-independent).
 struct PreparedText {
     std::string rendered; // empty for prepare_tokens()
     std::vector<TokenId> token_ids;
+    std::vector<vision::PreprocessedImage> images;
     bool starts_in_reasoning = false;
     // Present iff the request declared tools; drives the streaming tool-call decoder.
     std::shared_ptr<const ToolCallOutputContract> tool_call_output;
